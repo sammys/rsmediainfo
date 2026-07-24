@@ -106,6 +106,13 @@ pub enum MediaInfoError {
     #[error("{0}")]
     InvalidInput(String),
 
+    /// The JSON payload returned by the library could not be parsed.
+    ///
+    /// The carried message comes from the underlying JSON parser or from
+    /// [`EncodingErrorMode::Strict`].
+    #[error("{0}")]
+    JsonParseError(String),
+
     /// The XML payload returned by the library could not be parsed, or an
     /// invalid byte sequence was encountered under the strict encoding
     /// mode.

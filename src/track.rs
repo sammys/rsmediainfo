@@ -5,7 +5,9 @@
 //! attributes that came out of the underlying library's XML output.
 
 use indexmap::IndexMap;
+use quick_xml::events::attributes::Attr;
 use serde::{Deserialize, Serialize};
+use serde_json::Map;
 
 /// A single value stored on a [`Track`] attribute.
 ///
@@ -34,6 +36,8 @@ pub enum AttributeValue {
     /// `other_bit_rate`. Always paired with a non-list primary attribute
     /// of the same root name.
     List(Vec<String>),
+    /// Nested object
+    Object(IndexMap<String, AttributeValue>),
     /// An explicit null marker recorded for empty XML elements.
     Null,
 }
@@ -157,6 +161,7 @@ pub struct Track {
     /// The track type as reported by the source XML, e.g. `"General"`,
     /// `"Video"`, `"Audio"`, `"Text"`, `"Other"`, `"Image"`, `"Menu"`.
     /// Compared verbatim by the track-shortcut accessors on `MediaInfo`.
+    #[serde(alias = "@type")]
     pub track_type: String,
 
     /// All track attributes stored as key-value pairs. The track
@@ -230,7 +235,8 @@ impl Track {
             Some(AttributeValue::List(values)) => {
                 values.first().map(|value| TrackId::String(value.as_str()))
             }
-            Some(AttributeValue::Null) | None => None,
+            Some(AttributeValue::Object(_))
+            | Some(AttributeValue::Null) | None => None,
         }
     }
 
@@ -331,20 +337,51 @@ impl Track {
         );
 
         for (key, value) in &self.attributes {
-            let json_value = match value {
-                AttributeValue::String(s) => serde_json::Value::String(s.clone()),
-                AttributeValue::Int(i) => serde_json::Value::Number((*i).into()),
-                AttributeValue::List(l) => serde_json::Value::Array(
-                    l.iter()
-                        .map(|s| serde_json::Value::String(s.clone()))
-                        .collect(),
-                ),
-                AttributeValue::Null => serde_json::Value::Null,
-            };
-            data.insert(key.clone(), json_value);
+            // let json_value = match value {
+            //     AttributeValue::String(s) => serde_json::Value::String(s.clone()),
+            //     AttributeValue::Int(i) => serde_json::Value::Number((*i).into()),
+            //     AttributeValue::List(l) => serde_json::Value::Array(
+            //         l.iter()
+            //             .map(|s| serde_json::Value::String(s.clone()))
+            //             .collect(),
+            //     ),
+            //     AttributeValue::Object(obj) => {
+            //         let mut ret = Map::new();
+            //         for (k, v) in obj.iter() {
+            //             let value = serde_json::Value::from(v.clone());
+            //             ret.insert(k.clone(), value);
+            //         }
+            //         serde_json::Value::Object(ret)
+            //     },
+            //     AttributeValue::Null => serde_json::Value::Null,
+            // };
+            data.insert(key.clone(), value.clone().into());
         }
 
         data
+    }
+}
+
+impl From<AttributeValue> for serde_json::Value {
+    fn from(value: AttributeValue) -> Self {
+        match value {
+            AttributeValue::String(s) => serde_json::Value::String(s),
+            AttributeValue::Int(i) => serde_json::Value::Number(i.into()),
+            AttributeValue::List(l) => serde_json::Value::Array(
+                l.into_iter()
+                    .map(|s| serde_json::Value::String(s))
+                    .collect(),
+            ),
+            AttributeValue::Object(obj) => {
+                let mut ret = Map::new();
+                for (k, v) in obj.iter() {
+                    // let value = serde_json::Value::from(v.clone());
+                    ret.insert(k.clone(), v.clone().into());
+                }
+                serde_json::Value::Object(ret)
+            },
+            AttributeValue::Null => serde_json::Value::Null,
+        }
     }
 }
 
@@ -359,7 +396,8 @@ impl std::fmt::Display for Track {
             Some(AttributeValue::List(list)) => {
                 list.first().cloned().unwrap_or_else(|| "None".to_string())
             }
-            Some(AttributeValue::Null) | None => "None".to_string(),
+            Some(AttributeValue::Object(_))
+            | Some(AttributeValue::Null) | None => "None".to_string(),
         };
         write!(
             f,

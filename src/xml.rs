@@ -382,7 +382,8 @@ fn append_other_value(track: &mut Track, other_key: &str, value: String) {
         Some(AttributeValue::Null) | None => {
             track.set_list(other_key.to_string(), vec![value]);
         }
-        Some(AttributeValue::List(_)) => {}
+        Some(AttributeValue::Object(_))
+        | Some(AttributeValue::List(_)) => {}
     }
 }
 

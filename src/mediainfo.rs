@@ -409,6 +409,13 @@ impl ParseOptions {
     }
 }
 
+/// Wrapper that JSON output has.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MediaInfoJson {
+    /// Media content.
+    pub media: MediaInfo,
+}
+
 /// A parsed media file: an ordered list of [`Track`] values plus the
 /// associated track-shortcut accessors.
 ///
@@ -420,7 +427,11 @@ impl ParseOptions {
 /// threads freely.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaInfo {
+    #[serde(alias = "@ref")]
+    pub path: Option<PathBuf>,
+
     /// Tracks in source order, exposed through [`MediaInfo::tracks`].
+    #[serde(alias = "track")]
     tracks: Vec<Track>,
 }
 
@@ -618,7 +629,18 @@ impl MediaInfo {
     /// tests and for callers that produce tracks through some path
     /// other than the parse entrypoints.
     pub fn new(tracks: Vec<Track>) -> Self {
-        MediaInfo { tracks }
+        MediaInfo { path: None, tracks }
+    }
+
+    pub fn from_json(json: &str) -> Result<Self> {
+        let jd = &mut serde_json::Deserializer::from_str(json);
+
+        let mij = MediaInfoJson::deserialize(jd)
+            .map_err(|err| {
+                MediaInfoError::JsonParseError(err.to_string())
+            })?;
+
+        Ok(mij.media)
     }
 
     /// Constructs a [`MediaInfo`] from a pre-generated XML string using
@@ -666,7 +688,7 @@ impl MediaInfo {
     /// ```
     pub fn from_xml_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> Result<Self> {
         let tracks = xml::parse_xml_with_encoding(xml, encoding_mode)?;
-        Ok(MediaInfo { tracks })
+        Ok(MediaInfo { path: None, tracks })
     }
 
     /// Constructs a [`MediaInfo`] from a raw XML byte buffer with a
@@ -684,7 +706,7 @@ impl MediaInfo {
         encoding_mode: EncodingErrorMode,
     ) -> Result<Self> {
         let tracks = xml::parse_xml_bytes_with_encoding(xml_bytes, encoding_mode)?;
-        Ok(MediaInfo { tracks })
+        Ok(MediaInfo { path: None, tracks })
     }
 
     /// Constructs a [`MediaInfo`] from a raw XML byte buffer using the
