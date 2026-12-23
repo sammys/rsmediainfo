@@ -8,6 +8,7 @@
 use crate::error::{EncodingErrorMode, MediaInfoError, Result};
 use crate::track::{AttributeValue, Track};
 use quick_xml::Reader;
+use quick_xml::escape::unescape;
 use quick_xml::events::Event;
 use std::fmt::Write;
 
@@ -101,7 +102,9 @@ pub fn parse_xml_bytes_with_encoding(
 fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> Result<Vec<Track>> {
     let mut tracks = Vec::new();
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(false);
+    reader.config_mut().trim_text(false);
+    // A lone `&` is an error only in text that is used, where unescaping finds it.
+    reader.config_mut().allow_dangling_amp = true;
 
     let mut inside_file = false;
     let mut current_track: Option<Track> = None;
@@ -119,7 +122,7 @@ fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> R
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 let name_bytes = e.name();
-                let tag_name = bytes_to_string(name_bytes.as_ref(), encoding_mode)?;
+                let tag_name = bytes_to_string(name_bytes.as_ref().as_bytes(), encoding_mode)?;
                 seen_element = true;
 
                 match tag_name.as_str() {
@@ -133,8 +136,8 @@ fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> R
                         let mut track_type = String::new();
                         for attr in e.attributes() {
                             let attr = attr?;
-                            if attr.key.as_ref() == b"type" {
-                                track_type = bytes_to_string(&attr.value, encoding_mode)?;
+                            if attr.key.as_ref() == "type" {
+                                track_type = bytes_to_string(attr.value.as_bytes(), encoding_mode)?;
                                 break;
                             }
                         }
@@ -163,7 +166,7 @@ fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> R
             }
             Ok(Event::Empty(ref e)) => {
                 let name_bytes = e.name();
-                let tag_name = bytes_to_string(name_bytes.as_ref(), encoding_mode)?;
+                let tag_name = bytes_to_string(name_bytes.as_ref().as_bytes(), encoding_mode)?;
                 seen_element = true;
 
                 match tag_name.as_str() {
@@ -172,8 +175,8 @@ fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> R
                         let mut track_type = String::new();
                         for attr in e.attributes() {
                             let attr = attr?;
-                            if attr.key.as_ref() == b"type" {
-                                track_type = bytes_to_string(&attr.value, encoding_mode)?;
+                            if attr.key.as_ref() == "type" {
+                                track_type = bytes_to_string(attr.value.as_bytes(), encoding_mode)?;
                                 break;
                             }
                         }
@@ -220,8 +223,26 @@ fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> R
                     && track_depth == 1
                     && current_element_active
                 {
-                    let unescaped = e.unescape()?;
+                    let unescaped = unescape(e).map_err(quick_xml::Error::from)?;
                     let text = bytes_to_string(unescaped.as_bytes(), encoding_mode)?;
+                    if !text.is_empty() {
+                        current_element_has_text = true;
+                        if let Some(ref mut buffer) = current_element_text {
+                            buffer.push_str(&text);
+                        }
+                    }
+                }
+            }
+            // The reader reports each `&…;` as an event of its own, between the
+            // text before it and the text after it.
+            Ok(Event::GeneralRef(ref e)) => {
+                if current_track.is_some()
+                    && current_element_name.is_some()
+                    && track_depth == 1
+                    && current_element_active
+                {
+                    let reference = format!("&{};", e.borrow().into_inner());
+                    let text = unescape(&reference).map_err(quick_xml::Error::from)?;
                     if !text.is_empty() {
                         current_element_has_text = true;
                         if let Some(ref mut buffer) = current_element_text {
@@ -236,7 +257,7 @@ fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> R
                     && track_depth == 1
                     && current_element_active
                 {
-                    let text = bytes_to_string(e.as_ref(), encoding_mode)?;
+                    let text = bytes_to_string(e.as_bytes(), encoding_mode)?;
                     if !text.is_empty() {
                         current_element_has_text = true;
                         if let Some(ref mut buffer) = current_element_text {
@@ -247,7 +268,7 @@ fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> R
             }
             Ok(Event::End(ref e)) => {
                 let name_bytes = e.name();
-                let tag_name = bytes_to_string(name_bytes.as_ref(), encoding_mode)?;
+                let tag_name = bytes_to_string(name_bytes.as_ref().as_bytes(), encoding_mode)?;
                 seen_element = true;
 
                 match tag_name.as_str() {
@@ -734,6 +755,50 @@ mod tests {
 
         // Numeric character reference is also unescaped once and only once.
         assert_eq!(tracks[0].get_string("comment"), Some("x & y"));
+    }
+
+    #[test]
+    fn test_entities_join_the_text_around_them() {
+        // References next to each other, alone in an element, at either end of
+        // the text, and beside whitespace that has to survive.
+        let xml = r#"<File>
+<track type="General">
+<Title>&lt;&lt;A&gt;&gt;</Title>
+<Album>&quot;</Album>
+<Comment> &apos; x &#x26;&#38; </Comment>
+<Performer>a<![CDATA[&amp;]]>&amp;b</Performer>
+</track>
+</File>"#;
+
+        let tracks = parse_xml(xml).unwrap();
+        assert_eq!(tracks[0].get_string("title"), Some("<<A>>"));
+        assert_eq!(tracks[0].get_string("album"), Some("\""));
+        assert_eq!(tracks[0].get_string("comment"), Some(" ' x && "));
+        assert_eq!(tracks[0].get_string("performer"), Some("a&amp;&b"));
+    }
+
+    #[test]
+    fn test_unusable_references_are_errors() {
+        for text in ["&nosuch;", "a & b", "&#xZZ;", "&#0;", "&;"] {
+            let xml = format!("<File><track type=\"General\"><Title>{text}</Title></track></File>");
+            let result = parse_xml(&xml);
+            assert!(
+                matches!(result, Err(MediaInfoError::XmlParseError(_))),
+                "{text}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_references_outside_attributes_are_ignored() {
+        // Text that belongs to no attribute is skipped, whatever it holds.
+        for text in ["&nosuch;", "a & b"] {
+            let xml = format!(
+                "<File>{text}<track type=\"General\">{text}<Title>A<b>{text}</b></Title></track></File>"
+            );
+            let result = parse_xml(&xml);
+            assert_eq!(result.map(|t| t.len()).ok(), Some(1), "{text}");
+        }
     }
 
     #[test]
