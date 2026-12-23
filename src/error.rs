@@ -8,22 +8,19 @@
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// How invalid UTF-8 should be handled when decoding XML output from the
-/// underlying library.
-///
-/// The XML payload returned by the parser is supposed to be valid UTF-8, but
-/// in practice attribute values can occasionally contain stray bytes
-/// (filenames with mixed encodings, embedded metadata fields with corrupt
-/// text, and so on). This enum lets the caller pick the policy that best
-/// fits their use case.
+/// How [`MediaInfo::from_xml_bytes_with_encoding`](crate::MediaInfo::from_xml_bytes_with_encoding)
+/// handles invalid UTF-8 in an XML byte buffer. Native parse results and
+/// XML passed as `&str` are already valid UTF-8.
 ///
 /// # Example
 ///
 /// ```
-/// use rsmediainfo::{ParseOptions, EncodingErrorMode};
+/// use rsmediainfo::{MediaInfo, EncodingErrorMode};
 ///
-/// let options = ParseOptions::new()
-///     .encoding_errors(EncodingErrorMode::Replace);
+/// let bytes = b"<File><track type='Audio'><Title>A\xffB</Title></track></File>";
+/// let info = MediaInfo::from_xml_bytes_with_encoding(bytes, EncodingErrorMode::Ignore)?;
+/// assert_eq!(info.tracks()[0].get_string("title"), Some("AB"));
+/// # Ok::<(), rsmediainfo::MediaInfoError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncodingErrorMode {

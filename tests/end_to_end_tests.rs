@@ -216,6 +216,62 @@ fn test_parse_cover_data() {
     );
 }
 
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn test_structured_cover_matches_native_xml_with_utf16_description() {
+    use std::io::Cursor;
+
+    fn syncsafe(n: usize) -> [u8; 4] {
+        [21, 14, 7, 0].map(|shift| ((n >> shift) & 127) as u8)
+    }
+
+    // Reuse the tiny PNG and audio from the existing fixture. The APIC
+    // description includes a UTF-16 BOM and a two-byte terminator.
+    let sample = std::fs::read(test_file("sample_with_cover.mp3")).unwrap();
+    let tag_size = sample[6..10]
+        .iter()
+        .fold(0usize, |n, &b| (n << 7) | b as usize);
+    let png_start = sample.windows(4).position(|w| w == b"\x89PNG").unwrap();
+    let png_end = sample
+        .windows(8)
+        .position(|w| w == b"IEND\xaeB\x60\x82")
+        .unwrap()
+        + 8;
+    let png = &sample[png_start..png_end];
+    let mut apic = b"\x01image/png\0\x03\xff\xfe".to_vec();
+    for unit in "Front Cover\0".encode_utf16() {
+        apic.extend(unit.to_le_bytes());
+    }
+    apic.extend(png);
+    let ctx = MediaInfoContext::new().unwrap();
+    let options = ParseOptions::new().cover_data(true);
+    for version in [3, 4] {
+        let mut bytes = b"ID3".to_vec();
+        bytes.extend([version, 0, 0]);
+        bytes.extend(syncsafe(10 + apic.len()));
+        bytes.extend(b"APIC");
+        bytes.extend(if version == 4 {
+            syncsafe(apic.len())
+        } else {
+            (apic.len() as u32).to_be_bytes()
+        });
+        bytes.extend([0, 0]);
+        bytes.extend(&apic);
+        bytes.extend(&sample[10 + tag_size..]);
+        let mut reader = Cursor::new(bytes);
+        let mi = ctx
+            .parse_media_info_with_options(&mut reader, &options)
+            .unwrap();
+        // Different native versions may interpret the description differently.
+        // Whatever the library returns must survive structured parsing intact.
+        let xml = ctx
+            .parse_reader_to_string_with_options(&mut reader, &options.clone().output("OLDXML"))
+            .unwrap();
+        let native = MediaInfo::from_xml(&xml).unwrap();
+        assert_eq!(mi, native);
+    }
+}
+
 /// Verifies that cover data is *not* surfaced by default.
 ///
 /// When `cover_data` is left at its default of `false`, parsing a file that
@@ -479,6 +535,91 @@ fn test_parameter_output() {
 // =============================================================================
 // Reader-based parsing
 // =============================================================================
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn matroska_unique_id_is_available_without_precision_loss() {
+    let mi = MediaInfo::parse_media_info_path(test_file("sample.mkv")).unwrap();
+    let id = 316512989421817929798059249096004578493_u128;
+    let general = mi.general_tracks()[0];
+    assert_eq!(general.get_u128("unique_id"), Some(id));
+    let json: serde_json::Value = serde_json::from_str(&mi.to_json().unwrap()).unwrap();
+    assert_eq!(json["tracks"][0]["unique_id"], id.to_string());
+}
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn sequential_streams_report_native_track_formats() {
+    let ctx = MediaInfoContext::new().unwrap();
+    let formats = |info: &MediaInfo| {
+        info.tracks()
+            .iter()
+            .map(|t| {
+                (
+                    t.track_type().to_owned(),
+                    t.get_string("format").map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for name in ["sample.mp4", "sample.mkv", "issue55.flv"] {
+        let bytes = std::fs::read(test_file(name)).unwrap();
+        let expected = ctx.parse_media_info_path(test_file(name)).unwrap();
+        let mut input = bytes.as_slice();
+        let result = MediaInfo::parse_from_stream(&mut input).unwrap();
+        assert_eq!(
+            formats(result.as_media_info().unwrap()),
+            formats(&expected),
+            "{name}"
+        );
+        for size in [Some(4096), None] {
+            let options = ParseOptions::new().buffer_size(size);
+            let stream: &mut dyn std::io::Read = &mut bytes.as_slice();
+            let result = ctx
+                .parse_from_stream_with_options(stream, &options)
+                .unwrap();
+            assert_eq!(
+                formats(result.as_media_info().unwrap()),
+                formats(&expected),
+                "{name} {size:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn stream_starts_at_current_position_and_supports_raw_output() {
+    let bytes = std::fs::read(test_file("sample.mp4")).unwrap();
+    let mut prefixed = std::io::Cursor::new([b"skip".as_slice(), &bytes].concat());
+    prefixed.set_position(4);
+    let options = ParseOptions::new().output("JSON").buffer_size(None);
+    let raw = MediaInfo::parse_from_stream_with_options(&mut prefixed, &options)
+        .unwrap()
+        .into_output()
+        .unwrap();
+    let reference =
+        MediaInfo::parse_reader_to_string(&mut std::io::Cursor::new(bytes), "JSON").unwrap();
+    assert_eq!(raw, reference);
+}
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn reader_helpers_accept_trait_objects() {
+    let mut file = File::open(test_file("sample.mp4")).unwrap();
+    let reader: &mut dyn rsmediainfo::ReadSeek = &mut file;
+    let expected = MediaInfoContext::new()
+        .unwrap()
+        .parse_from_reader(reader)
+        .unwrap();
+    assert_eq!(MediaInfo::parse_from_reader(reader).unwrap(), expected);
+    let options = ParseOptions::new().output("JSON");
+    let json = MediaInfo::parse_from_reader_with_options(reader, &options).unwrap();
+    assert_eq!(
+        json.as_output().unwrap(),
+        MediaInfo::parse_reader_to_string(reader, "JSON").unwrap()
+    );
+}
 
 /// Verifies parsing from file-like objects (readers).
 #[test]
@@ -893,18 +1034,57 @@ fn test_buffer_size_small_chunks_match_default() {
     }
 }
 
-/// Verifies that `buffer_size = None` consumes the reader in a single call
-/// without crashing and produces a structurally consistent `MediaInfo`.
-///
-/// The one-shot and chunked code paths feed the underlying library data in
-/// fundamentally different shapes, so the library is free to surface a
-/// different set of optional attributes between the two. The contract this
-/// test pins down is the stable subset every consumer relies on:
-///
-///   - the same number of tracks
-///   - the same per-track types in the same order
-///   - the same `track_id`, `format`, and `duration` on the non-General tracks
-///
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn test_pcm_wave_reader_buffer_sizes() {
+    // One second of stereo 16-bit PCM, spanning multiple native reads.
+    let data_size = 44_100u32 * 4;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data_size).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    wav.extend(44_100u32.to_le_bytes());
+    wav.extend(data_size.to_le_bytes());
+    wav.extend(b"\x04\0\x10\0data");
+    wav.extend(data_size.to_le_bytes());
+    wav.resize(44 + data_size as usize, 0);
+
+    for size in [Some(4096), Some(256 * 1024), None] {
+        let mut reader = std::io::Cursor::new(&wav);
+        let opts = ParseOptions::new().buffer_size(size);
+        let info = MediaInfo::parse_media_info_with_options(&mut reader, &opts).unwrap();
+        let audio = info.audio_tracks()[0];
+        assert_eq!(audio.get_string("format"), Some("PCM"));
+        assert_eq!(audio.get_int("channel_s"), Some(2));
+        assert_eq!(audio.get_int("sampling_rate"), Some(44100));
+    }
+}
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn test_reader_retries_interrupted_read() {
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    struct InterruptedOnce(File, bool);
+    impl Read for InterruptedOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.1) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.0.read(buf)
+        }
+    }
+    impl Seek for InterruptedOnce {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    let mut reader = InterruptedOnce(File::open(test_file("mp3.mp3")).unwrap(), true);
+    let info = MediaInfo::parse_media_info(&mut reader).unwrap();
+    assert_eq!(info.audio_tracks().len(), 1);
+}
+
+/// Verify that whole-file input preserves the default reader's track metadata.
 #[test]
 #[ignore = "Requires libmediainfo installation"]
 fn test_buffer_size_none_reads_in_one_shot() {
@@ -964,13 +1144,19 @@ fn test_buffer_size_none_reads_in_one_shot() {
 // Track parsing edge cases
 // =============================================================================
 
-/// Verifies parsing a file with known track count.
+/// A metadata field named `track` must not replace the General track.
 #[test]
 #[ignore = "Requires libmediainfo installation"]
 fn test_track_parsing_issue55() {
     let mi = MediaInfo::parse_media_info(&test_file("issue55.flv"))
         .expect("Failed to parse issue55.flv");
     assert_eq!(mi.tracks().len(), 2, "Expected 2 tracks in issue55.flv");
+    assert_eq!(mi.general_tracks().len(), 1);
+    assert_eq!(
+        mi.general_tracks()[0].get_string("format"),
+        Some("Flash Video")
+    );
+    assert_eq!(mi.audio_tracks().len(), 1);
 }
 
 // =============================================================================

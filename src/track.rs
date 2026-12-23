@@ -5,7 +5,6 @@
 //! attributes that came out of the underlying library's XML output.
 
 use indexmap::IndexMap;
-use quick_xml::events::attributes::Attr;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 
@@ -83,6 +82,16 @@ impl AttributeValue {
         }
     }
 
+    /// Reads a nonnegative integer or a decimal string as a `u128`.
+    /// Negative values, overflow and non-integer attributes return `None`.
+    pub fn as_u128(&self) -> Option<u128> {
+        match self {
+            Self::Int(value) => u128::try_from(*value).ok(),
+            Self::String(value) => value.parse().ok(),
+            Self::List(_) | Self::Object(_) | Self::Null => None,
+        }
+    }
+
     /// Returns the value as a list reference if it is a [`List`](Self::List).
     ///
     /// Returns `None` for any other variant.
@@ -106,9 +115,9 @@ impl AttributeValue {
 /// Attribute names are normalized to lowercase, with surrounding
 /// whitespace and underscores stripped. Interior underscores are
 /// preserved, so `Stream_Size` becomes `stream_size`, `_Format_` becomes
-/// `format`, and `  Duration  ` becomes `duration`. The single special
-/// case is the bare key `id`, which is rewritten to `track_id` so callers
-/// can address it consistently across track types.
+/// `format`, and `  Duration  ` becomes `duration`. The bare key `id` becomes
+/// `track_id`. An XML field named `Track_Type` goes into `other_track_type`
+/// to preserve the track kind. The `typeorder` attribute is stored when present.
 ///
 /// # Repeated attributes
 ///
@@ -117,11 +126,9 @@ impl AttributeValue {
 /// 1. The first value is stored under the canonical key.
 /// 2. Subsequent values are appended to a sibling list under
 ///    `other_<name>`.
-/// 3. After the track is fully parsed, if any of the values can be parsed
-///    as an integer, the integer is promoted into the primary slot and
-///    the original primary string is appended to the end of the
-///    `other_<name>` list. The `other_<name>` list itself is preserved
-///    in encounter order.
+/// 3. A primary value that fits in `i64` becomes an integer. Otherwise the
+///    first integer in the list, if any, becomes the primary value. In
+///    that case the displaced string is appended to the original list.
 ///
 /// This means a `<Duration>` element that appears as `3000`, then
 /// `"3 s 0 ms"`, then `"00:00:03.000"` ends up exposed as
@@ -264,6 +271,13 @@ impl Track {
         self.get(key).and_then(|v| v.as_int())
     }
 
+    /// Reads a nonnegative integer up to `u128::MAX`, including Matroska
+    /// `unique_id` values too large for [`Self::get_int`]. The original
+    /// attribute and its JSON representation remain unchanged.
+    pub fn get_u128(&self, key: &str) -> Option<u128> {
+        self.get(key).and_then(AttributeValue::as_u128)
+    }
+
     /// Returns the attribute as a string slice if it is stored as one.
     ///
     /// Returns `None` for missing keys, null values, integer values, and
@@ -369,7 +383,7 @@ impl From<AttributeValue> for serde_json::Value {
             AttributeValue::Int(i) => serde_json::Value::Number(i.into()),
             AttributeValue::List(l) => serde_json::Value::Array(
                 l.into_iter()
-                    .map(|s| serde_json::Value::String(s))
+                    .map(serde_json::Value::String)
                     .collect(),
             ),
             AttributeValue::Object(obj) => {

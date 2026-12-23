@@ -1,14 +1,15 @@
 //! XML parsing utilities for MediaInfo output.
 //!
 //! Turns the XML payload returned by the underlying media library into a
-//! flat vector of [`Track`] values. Two historical document layouts are
-//! accepted: the older form with `<File>` as the root element, and the
-//! newer wrapped form `<MediaInfo>…<File>…</File>…</MediaInfo>`.
+//! flat vector of [`Track`] values. Supports legacy `<File>` containers
+//! and the `<media>` containers used in MediaInfo XML 2.0.
 
 use crate::error::{EncodingErrorMode, MediaInfoError, Result};
 use crate::track::{AttributeValue, Track};
-use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::NsReader;
+use quick_xml::escape::resolve_xml_entity;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::ResolveResult;
 use std::fmt::Write;
 
 /// Converts bytes to a string using the specified encoding error mode.
@@ -47,268 +48,169 @@ where
     output
 }
 
-/// Parses an XML payload into a vector of [`Track`] values using the strict
-/// encoding mode.
-///
-/// Both the older `<File>`-rooted layout and the newer
-/// `<MediaInfo>…<File>…</File>…</MediaInfo>` wrapper are accepted. Each
-/// element nested directly under a `<track>` becomes one entry on the
-/// resulting track, with attribute names normalized and repeated attributes
-/// folded into `other_<name>` lists.
-///
-/// # Arguments
-///
-/// * `xml` - The XML string to parse
-///
-/// # Returns
-///
-/// A vector of [`Track`] values built from the XML in document order.
-#[allow(dead_code)]
-pub(crate) fn parse_xml(xml: &str) -> Result<Vec<Track>> {
-    parse_xml_with_encoding(xml, EncodingErrorMode::Strict)
+/// A string already contains valid UTF-8. Only byte input requires decoding.
+pub fn parse_xml_with_encoding(xml: &str, _encoding_mode: EncodingErrorMode) -> Result<Vec<Track>> {
+    parse_xml(xml)
 }
 
-/// Parses an XML payload into a vector of [`Track`] values using the
-/// caller-supplied encoding mode.
-///
-/// The encoding mode is consulted whenever a byte slice in the input cannot
-/// be decoded as UTF-8 — see [`EncodingErrorMode`] for the available
-/// strategies. The structural rules are the same as [`parse_xml`].
-///
-/// # Arguments
-///
-/// * `xml` - The XML string to parse
-/// * `encoding_mode` - How to handle invalid UTF-8 sequences
-///
-/// # Returns
-///
-/// A vector of [`Track`] values built from the XML in document order.
-pub fn parse_xml_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> Result<Vec<Track>> {
-    parse_xml_str_with_encoding(xml, encoding_mode)
-}
-
-/// Parses MediaInfo XML output from raw bytes with specified encoding mode.
-///
-/// This handles invalid UTF-8 sequences according to the encoding mode before parsing.
+/// Apply the encoding error policy before parsing the resulting UTF-8 text.
 pub fn parse_xml_bytes_with_encoding(
     xml_bytes: &[u8],
     encoding_mode: EncodingErrorMode,
 ) -> Result<Vec<Track>> {
     let xml_text = bytes_to_string(xml_bytes, encoding_mode)?;
-    parse_xml_str_with_encoding(&xml_text, encoding_mode)
+    parse_xml(&xml_text)
 }
 
-fn parse_xml_str_with_encoding(xml: &str, encoding_mode: EncodingErrorMode) -> Result<Vec<Track>> {
+fn track_from_element(element: &BytesStart<'_>) -> Result<Track> {
+    let mut kind = String::new();
+    let mut type_order = None;
+    for attr in element.attributes() {
+        let attr = attr?;
+        let value = || attr.normalized_value(quick_xml::XmlVersion::Implicit1_0);
+        match attr.key.as_ref() {
+            "type" => kind = value()?.into_owned(),
+            "typeorder" => type_order = Some(value()?.into_owned()),
+            _ => {}
+        }
+    }
+    let mut track = Track::new(kind);
+    // The order among streams of the same kind is distinct from the ID
+    // and from the stream's position among all tracks in the container.
+    if let Some(order) = type_order {
+        track.set_string("typeorder".into(), order);
+    }
+    Ok(track)
+}
+
+/// Read direct track fields and the additional fields grouped under
+/// `<extra>` in MediaInfo XML 2.0. OLDXML already emits these as direct fields.
+/// Only return tracks once the entire document has closed.
+fn parse_xml(xml: &str) -> Result<Vec<Track>> {
     let mut tracks = Vec::new();
-    let mut reader = Reader::from_str(xml);
-    reader.trim_text(false);
+    let mut reader = NsReader::from_str(xml);
+    // Give empty fields and tracks the same handling as explicit start/end pairs.
+    reader.config_mut().expand_empty_elements = true;
 
-    let mut inside_file = false;
+    let mut depth = 0usize;
+    let mut seen_root = false;
+    let mut container_depth = None;
+    let mut modern_xml = false;
+    let mut in_extra = false;
     let mut current_track: Option<Track> = None;
-    let mut current_element_name: Option<String> = None;
-    let mut current_element_has_text = false;
+    let mut current_element_name = String::new();
     let mut current_element_active = false;
-    let mut current_element_text: Option<String> = None;
-    let mut track_depth: usize = 0;
-    let mut repeated_attributes: Vec<(String, String)> = Vec::new();
-    let mut seen_element = false;
-
-    let mut buf = Vec::new();
+    let mut current_element_text = String::new();
+    let mut repeated_attributes = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
-                let name_bytes = e.name();
-                let tag_name = bytes_to_string(name_bytes.as_ref(), encoding_mode)?;
-                seen_element = true;
-
-                match tag_name.as_str() {
-                    // Both layouts are accepted: the older `<File>`-rooted form
-                    // and the newer `<MediaInfo>...<File>...</File>...</MediaInfo>`
-                    // wrapper.
-                    "File" => {
-                        inside_file = true;
+        match reader.read_event()? {
+            Event::Start(e) => {
+                if depth == 0 {
+                    if seen_root {
+                        return Err(MediaInfoError::xml_parse_error(
+                            "Multiple XML roots".to_string(),
+                        ));
                     }
-                    "track" if inside_file => {
-                        let mut track_type = String::new();
-                        for attr in e.attributes() {
-                            let attr = attr?;
-                            if attr.key.as_ref() == b"type" {
-                                track_type = bytes_to_string(&attr.value, encoding_mode)?;
-                                break;
-                            }
+                    seen_root = true;
+                }
+                depth += 1;
+                // XML tools can rewrite the default MediaInfo namespace as a
+                // prefix. Keep unrelated prefixes so custom tags stay distinct.
+                let (namespace, local) = reader.resolver().resolve_element(e.name());
+                let name = match namespace {
+                    ResolveResult::Bound(ns)
+                        if ns.into_inner() == "https://mediaarea.net/mediainfo" =>
+                    {
+                        local.into_inner()
+                    }
+                    _ => e.name().into_inner(),
+                };
+                if let Some(container) = container_depth {
+                    if depth == container + 1 && name == "track" {
+                        current_track = Some(track_from_element(&e)?);
+                    } else if current_track.is_some() {
+                        if modern_xml && depth == container + 2 && name == "extra" {
+                            in_extra = true;
+                            continue;
                         }
-
-                        current_track = Some(Track::new(track_type));
-                        repeated_attributes.clear();
-                        current_element_name = None;
-                        current_element_has_text = false;
-                        current_element_active = false;
-                        current_element_text = None;
-                        track_depth = 0;
-                    }
-                    _ if current_track.is_some() => {
-                        track_depth += 1;
-                        if track_depth == 1 {
-                            current_element_name = Some(normalize_attribute_name(&tag_name));
-                            current_element_has_text = false;
-                            current_element_active = true;
-                            current_element_text = Some(String::new());
-                        } else if track_depth == 2 {
-                            current_element_active = false;
+                        current_element_active = depth == container + 2 + usize::from(in_extra);
+                        if current_element_active {
+                            current_element_name = normalize_attribute_name(name);
+                            current_element_text.clear();
                         }
                     }
-                    _ => {}
+                } else if matches!(name, "File" | "media") {
+                    container_depth = Some(depth);
+                    modern_xml = name == "media";
                 }
             }
-            Ok(Event::Empty(ref e)) => {
-                let name_bytes = e.name();
-                let tag_name = bytes_to_string(name_bytes.as_ref(), encoding_mode)?;
-                seen_element = true;
-
-                match tag_name.as_str() {
-                    "File" => {}
-                    "track" if inside_file => {
-                        let mut track_type = String::new();
-                        for attr in e.attributes() {
-                            let attr = attr?;
-                            if attr.key.as_ref() == b"type" {
-                                track_type = bytes_to_string(&attr.value, encoding_mode)?;
-                                break;
-                            }
-                        }
-
-                        let mut track = Track::new(track_type);
-                        process_integer_conversion(&mut track, &repeated_attributes);
-                        tracks.push(track);
-                        repeated_attributes.clear();
-                        current_track = None;
-                        track_depth = 0;
-                        current_element_name = None;
-                        current_element_has_text = false;
-                        current_element_active = false;
-                        current_element_text = None;
-                    }
-                    _ if current_track.is_some() => {
-                        track_depth += 1;
-                        if track_depth == 1 {
-                            let element_name = normalize_attribute_name(&tag_name);
-                            if let Some(ref mut track) = current_track {
-                                apply_attribute_value(
-                                    track,
-                                    &element_name,
-                                    None,
-                                    &mut repeated_attributes,
-                                );
-                            }
-                        }
-
-                        track_depth = track_depth.saturating_sub(1);
-                        if track_depth == 0 {
-                            current_element_name = None;
-                            current_element_has_text = false;
-                            current_element_active = false;
-                            current_element_text = None;
-                        }
-                    }
-                    _ => {}
+            Event::Text(text) if current_element_active => {
+                current_element_text.push_str(&text.xml10_content());
+            }
+            Event::CData(text) if current_element_active => {
+                current_element_text.push_str(&text.xml10_content());
+            }
+            // References arrive separately from text. Decode each exactly once
+            // and leave literal CDATA untouched.
+            Event::GeneralRef(reference) if current_element_active => {
+                if let Some(ch) = reference.resolve_char_ref()? {
+                    current_element_text.push(ch);
+                } else if let Some(value) = resolve_xml_entity(&reference) {
+                    current_element_text.push_str(value);
+                } else {
+                    return Err(MediaInfoError::xml_parse_error(format!(
+                        "Unknown XML entity &{};",
+                        reference.as_ref()
+                    )));
                 }
             }
-            Ok(Event::Text(ref e)) => {
-                if current_track.is_some()
-                    && current_element_name.is_some()
-                    && track_depth == 1
-                    && current_element_active
-                {
-                    let unescaped = e.unescape()?;
-                    let text = bytes_to_string(unescaped.as_bytes(), encoding_mode)?;
-                    if !text.is_empty() {
-                        current_element_has_text = true;
-                        if let Some(ref mut buffer) = current_element_text {
-                            buffer.push_str(&text);
-                        }
-                    }
-                }
-            }
-            Ok(Event::CData(ref e)) => {
-                if current_track.is_some()
-                    && current_element_name.is_some()
-                    && track_depth == 1
-                    && current_element_active
-                {
-                    let text = bytes_to_string(e.as_ref(), encoding_mode)?;
-                    if !text.is_empty() {
-                        current_element_has_text = true;
-                        if let Some(ref mut buffer) = current_element_text {
-                            buffer.push_str(&text);
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                let name_bytes = e.name();
-                let tag_name = bytes_to_string(name_bytes.as_ref(), encoding_mode)?;
-                seen_element = true;
-
-                match tag_name.as_str() {
-                    "track" => {
+            Event::End(_) => {
+                if let Some(container) = container_depth {
+                    if depth == container {
+                        container_depth = None;
+                    } else if depth == container + 1 {
                         if let Some(mut track) = current_track.take() {
                             process_integer_conversion(&mut track, &repeated_attributes);
                             tracks.push(track);
+                            repeated_attributes.clear();
                         }
-                        repeated_attributes.clear();
-                        track_depth = 0;
-                        current_element_name = None;
-                        current_element_has_text = false;
+                    } else if depth == container + 2 && in_extra {
+                        in_extra = false;
+                    } else if depth == container + 2 + usize::from(in_extra)
+                        && let Some(track) = &mut current_track
+                    {
                         current_element_active = false;
-                        current_element_text = None;
-                    }
-                    "File" => {
-                        inside_file = false;
-                    }
-                    _ => {
-                        if track_depth == 1
-                            && let (Some(track), Some(element_name)) =
-                                (&mut current_track, &current_element_name)
-                        {
-                            if current_element_has_text {
-                                let text = current_element_text.take().unwrap_or_default();
-                                apply_attribute_value(
-                                    track,
-                                    element_name,
-                                    Some(text),
-                                    &mut repeated_attributes,
-                                );
-                            } else {
-                                apply_attribute_value(
-                                    track,
-                                    element_name,
-                                    None,
-                                    &mut repeated_attributes,
-                                );
-                            }
-                        }
-
-                        track_depth = track_depth.saturating_sub(1);
-
-                        if track_depth == 0 {
-                            current_element_name = None;
-                            current_element_has_text = false;
-                            current_element_active = false;
-                            current_element_text = None;
-                        }
+                        let text = std::mem::take(&mut current_element_text);
+                        apply_attribute_value(
+                            track,
+                            &current_element_name,
+                            (!text.is_empty()).then_some(text),
+                            &mut repeated_attributes,
+                        );
                     }
                 }
+                depth -= 1;
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(MediaInfoError::xml_parse_error(e.to_string())),
+            Event::CData(_) | Event::GeneralRef(_) if depth == 0 => {
+                return Err(MediaInfoError::xml_parse_error(
+                    "Content outside XML root".to_string(),
+                ));
+            }
+            Event::Text(text) if depth == 0 && !text.trim().is_empty() => {
+                return Err(MediaInfoError::xml_parse_error(
+                    "Text outside XML root".to_string(),
+                ));
+            }
+            Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
 
-    if !seen_element {
-        return Err(MediaInfoError::xml_parse_error("Invalid XML".to_string()));
+    if !seen_root || depth != 0 {
+        return Err(MediaInfoError::xml_parse_error(
+            "Invalid or incomplete XML".to_string(),
+        ));
     }
 
     Ok(tracks)
@@ -343,6 +245,14 @@ fn apply_attribute_value(
     value: Option<String>,
     repeated_attributes: &mut Vec<(String, String)>,
 ) {
+    // The track's type is already supplied by <track type="...">.
+    // A similarly named tag must not overwrite it in flattened JSON.
+    if element_name == "track_type" {
+        if let Some(text) = value {
+            append_other_value(track, "other_track_type", text);
+        }
+        return;
+    }
     match value {
         Some(text) => {
             if track.get(element_name).is_some() {
@@ -408,36 +318,22 @@ fn append_other_value(track: &mut Track, other_key: &str, value: String) {
 /// 3. If no integer is found anywhere, the values are left untouched.
 fn process_integer_conversion(track: &mut Track, repeated_attributes: &[(String, String)]) {
     for (primary_key, other_key) in repeated_attributes {
-        let primary_value = match track.get(primary_key) {
-            Some(AttributeValue::String(s)) => s.clone(),
-            _ => continue,
+        let Some(primary_value) = track.get_string(primary_key) else {
+            continue;
         };
 
-        if let Ok(int_val) = primary_value.parse::<i64>() {
+        // Ignore surrounding whitespace only when testing for an integer.
+        // Text metadata and all original display variants retain their spacing.
+        if let Ok(int_val) = primary_value.trim().parse::<i64>() {
             track.set_int(primary_key.clone(), int_val);
-        } else {
-            let other_values = match track.get(other_key) {
-                Some(AttributeValue::List(l)) => l.clone(),
-                _ => continue,
-            };
-
-            let mut found_int = false;
-            // Preserve original list order; append the displaced primary string
-            // after promoting an integer from `other_*` into the primary slot.
-            let mut new_other_values = other_values.clone();
-
-            for other_val in other_values.iter() {
-                if let Ok(int_val) = other_val.parse::<i64>() {
-                    track.set_int(primary_key.clone(), int_val);
-                    new_other_values.push(primary_value.clone());
-                    found_int = true;
-                    break;
-                }
-            }
-
-            if found_int {
-                track.set_list(other_key.clone(), new_other_values);
-            }
+        } else if let Some(int_val) = track.get_list(other_key).and_then(|values| {
+            values
+                .iter()
+                .find_map(|value| value.trim().parse::<i64>().ok())
+        }) {
+            let original = primary_value.to_owned();
+            track.set_int(primary_key.clone(), int_val);
+            append_other_value(track, other_key, original);
         }
     }
 }
@@ -735,6 +631,55 @@ mod tests {
 
         // Numeric character reference is also unescaped once and only once.
         assert_eq!(tracks[0].get_string("comment"), Some("x & y"));
+    }
+
+    #[test]
+    fn test_references_and_cdata_preserve_text_order() {
+        let xml = r#"<File><track type="General">
+<Title>&lt;&#x1F3B5;&#32;A<![CDATA[&amp;]]>&quot;B&apos;&gt;</Title>
+<Comment>&amp;</Comment>
+</track></File>"#;
+
+        let tracks = parse_xml(xml).unwrap();
+        assert_eq!(
+            tracks[0].get_string("title"),
+            Some("<\u{1F3B5} A&amp;\"B'>")
+        );
+        assert_eq!(tracks[0].get_string("comment"), Some("&"));
+    }
+
+    #[test]
+    fn test_invalid_references_return_xml_errors() {
+        for reference in ["&unknown;", "&#xZZ;", "&amp"] {
+            let xml =
+                format!(r#"<File><track type="General"><Title>{reference}</Title></track></File>"#);
+            assert!(matches!(
+                parse_xml(&xml),
+                Err(MediaInfoError::XmlParseError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_duplicate_attributes_before_track_type_are_rejected() {
+        for track in [
+            r#"<track id="1" id="2" type="Audio"/>"#,
+            r#"<track id="1" id="2" type="Audio"></track>"#,
+        ] {
+            let xml = format!("<File>{track}</File>");
+            assert!(matches!(
+                parse_xml(&xml),
+                Err(MediaInfoError::XmlParseError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_xml_char_ref_replacement_in_text() {
+        let xml = b"<File><track type=\"General\"><Title>A\xff&amp;B</Title></track></File>";
+        let tracks =
+            parse_xml_bytes_with_encoding(xml, EncodingErrorMode::XmlCharRefReplace).unwrap();
+        assert_eq!(tracks[0].get_string("title"), Some("A\u{ff}&B"));
     }
 
     #[test]

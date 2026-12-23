@@ -139,7 +139,7 @@ fn test_context_shared_across_threads() {
 }
 
 // ---------------------------------------------------------------------------
-// LibraryMismatch guard
+// Bundled library
 // ---------------------------------------------------------------------------
 
 /// Returns the bundled library path recorded by `build.rs` through the
@@ -155,6 +155,69 @@ fn bundled_library_path() -> Option<PathBuf> {
     }
     None
 }
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn library_path_reports_the_successful_loader_argument() {
+    let ctx = MediaInfoContext::new().unwrap();
+    assert!(ctx.library_file().is_none());
+    assert!(!ctx.library_path().as_os_str().is_empty());
+    assert_eq!(ctx.library_path(), MediaInfo::library_path(None).unwrap());
+    assert_eq!(ctx.clone().library_path(), ctx.library_path());
+    if let Some(path) = bundled_library_path() {
+        let from_dir = MediaInfoContext::with_library_search_dir(path.parent().unwrap()).unwrap();
+        assert!(from_dir.library_file().is_none());
+        assert_eq!(from_dir.library_path(), path);
+        let pinned = MediaInfoContext::with_library_file(&path).unwrap();
+        assert_eq!(pinned.library_file(), Some(path.as_path()));
+        assert_eq!(pinned.library_path(), path);
+        assert_eq!(MediaInfo::library_path(Some(&path)).unwrap(), path);
+    }
+}
+
+#[test]
+fn library_path_reports_missing_file() {
+    assert!(matches!(
+        MediaInfo::library_path(Some(&test_file("nonexistent-library"))),
+        Err(MediaInfoError::LibraryNotFound { .. })
+    ));
+}
+
+#[test]
+#[ignore = "Requires the bundled MediaInfo library"]
+fn test_bundled_version_and_mp4_metadata() {
+    let Some(path) = bundled_library_path() else {
+        assert!(option_env!("RS_MEDIAINFO_BUNDLED_DIR").is_none());
+        return;
+    };
+    // Load the staged file explicitly so a system install cannot mask a stale cache.
+    let ctx = MediaInfoContext::with_library_file(path).unwrap();
+    assert_eq!(ctx.library_version_string(), "26.12");
+
+    let path = test_file("sample.mp4");
+    let mi = ctx.parse_media_info_path(&path).unwrap();
+    let general = mi.general_tracks()[0];
+    assert_eq!(general.get_string("format"), Some("MP4"));
+    assert_eq!(general.get_string("codec_id"), Some("isom"));
+    let video = mi.video_tracks()[0];
+    assert_eq!(video.get_string("format"), Some("AVC"));
+    assert_eq!(video.get_int("width"), Some(1920));
+    assert_eq!(video.get_int("height"), Some(1080));
+
+    let json: serde_json::Value =
+        serde_json::from_str(&ctx.parse_to_string(&path, "JSON").unwrap()).unwrap();
+    assert_eq!(json["media"]["track"][0]["Format"], "MP4");
+
+    let xml = ctx.parse_to_string(&path, "XML").unwrap();
+    let parsed = MediaInfo::from_xml(&xml).unwrap();
+    assert_eq!(parsed.tracks().len(), mi.tracks().len());
+    assert_eq!(parsed.general_tracks()[0].get_string("format"), Some("MP4"));
+    assert_eq!(parsed.video_tracks()[0].get_string("format"), Some("AVC"));
+}
+
+// ---------------------------------------------------------------------------
+// LibraryMismatch guard
+// ---------------------------------------------------------------------------
 
 #[test]
 #[ignore = "Requires libmediainfo installation"]
@@ -281,6 +344,115 @@ fn test_context_raw_output_mode() {
 // ---------------------------------------------------------------------------
 // Option isolation between calls
 // ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn test_errors_reset_custom_options() {
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    struct FailingReader;
+    impl Seek for FailingReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            Ok(if matches!(pos, SeekFrom::End(_)) {
+                100
+            } else {
+                0
+            })
+        }
+    }
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("simulated read failure"))
+        }
+    }
+
+    let ctx = MediaInfoContext::new().unwrap();
+    if !ctx.library_version().supports_reset() {
+        return;
+    }
+    let path = test_file("sample.mp4");
+    let before = ctx.parse_to_string(&path, "text").unwrap();
+    let options =
+        ParseOptions::new().mediainfo_options(HashMap::from([("Language".into(), "raw".into())]));
+    let missing = test_file("missing-file.mp4");
+    assert!(matches!(
+        ctx.parse_path_with_options(missing, &options),
+        Err(MediaInfoError::FileNotFound(_))
+    ));
+    assert_eq!(ctx.parse_to_string(&path, "text").unwrap(), before);
+    assert!(matches!(
+        ctx.parse_from_reader_with_options(&mut FailingReader, &options),
+        Err(MediaInfoError::IoError(_))
+    ));
+    assert_eq!(ctx.parse_to_string(&path, "text").unwrap(), before);
+    assert!(matches!(
+        ctx.parse_from_stream_with_options(&mut FailingReader, &options),
+        Err(MediaInfoError::IoError(_))
+    ));
+    assert_eq!(ctx.parse_to_string(&path, "text").unwrap(), before);
+}
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn test_invalid_buffer_is_rejected_before_reading() {
+    let ctx = MediaInfoContext::new().unwrap();
+    let mut reader = std::io::Cursor::new([1, 2, 3]);
+    reader.set_position(1);
+    for size in [0, usize::MAX] {
+        let options = ParseOptions::new().buffer_size(Some(size));
+        assert!(matches!(
+            ctx.parse_from_reader_with_options(&mut reader, &options),
+            Err(MediaInfoError::InvalidInput(_))
+        ));
+        assert_eq!(reader.position(), 1);
+        assert!(matches!(
+            ctx.parse_from_stream_with_options(&mut reader, &options),
+            Err(MediaInfoError::InvalidInput(_))
+        ));
+        assert_eq!(reader.position(), 1);
+    }
+}
+
+#[test]
+#[ignore = "Requires libmediainfo installation"]
+fn custom_display_options_take_precedence_without_changing_the_output_format() {
+    let ctx = MediaInfoContext::new().unwrap();
+    if !ctx.library_version().supports_reset() {
+        return;
+    }
+    let path = test_file("sample.mp4");
+    let default = ctx.parse_media_info_path(&path).unwrap();
+    let brief = ParseOptions::new().full(false);
+    let compact = ctx
+        .parse_media_info_path_with_options(&path, &brief)
+        .unwrap();
+    assert_ne!(default, compact);
+    let custom = brief.mediainfo_options(HashMap::from([
+        ("Complete".into(), "1".into()),
+        ("Inform".into(), "JSON".into()),
+    ]));
+    assert_eq!(
+        ctx.parse_media_info_path_with_options(&path, &custom)
+            .unwrap(),
+        default
+    );
+
+    let path = test_file("aac_he_v2.aac");
+    let normal = ctx.parse_media_info_path(&path).unwrap();
+    let legacy = ParseOptions::new().legacy_stream_display(true);
+    let expected = ctx
+        .parse_media_info_path_with_options(&path, &legacy)
+        .unwrap();
+    assert_ne!(normal, expected);
+    let custom = ParseOptions::new()
+        .mediainfo_options(HashMap::from([("LegacyStreamDisplay".into(), "1".into())]));
+    assert_eq!(
+        ctx.parse_media_info_path_with_options(&path, &custom)
+            .unwrap(),
+        expected
+    );
+    assert_eq!(ctx.parse_media_info_path(&path).unwrap(), normal);
+}
 
 #[test]
 #[ignore = "Requires libmediainfo installation"]

@@ -1,6 +1,5 @@
 //! Example that downloads a remote media file over HTTP/HTTPS, hands the
-//! bytes to the parser through an in-memory cursor, and prints the audio and
-//! video tracks as a structured data dictionary.
+//! bytes to the parser through an in-memory cursor, and prints all tracks as JSON.
 //!
 //! Run with:
 //!
@@ -19,19 +18,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response = reqwest::blocking::get(&url)?.error_for_status()?;
     let bytes = response.bytes()?;
 
-    let mut cursor = Cursor::new(bytes.to_vec());
+    let mut cursor = Cursor::new(bytes);
     let mi = MediaInfo::parse_media_info(&mut cursor)?;
 
-    for track in mi.tracks() {
-        match track.track_type() {
-            "Audio" | "Video" => {
-                let data = track.to_data();
-                println!("{} track:", track.track_type());
-                println!("{data:#?}");
-            }
-            _ => {}
-        }
-    }
+    println!("{}", serde_json::to_string_pretty(&mi.to_data())?);
 
     Ok(())
 }

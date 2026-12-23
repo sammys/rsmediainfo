@@ -22,6 +22,24 @@ fn test_file(name: &str) -> PathBuf {
 // =============================================================================
 
 #[test]
+fn track_type_metadata_cannot_replace_the_stream_kind() {
+    let mi = MediaInfo::from_xml(
+        r#"<MediaInfo><media><track type="Audio"><extra>
+        <Track_Type>live</Track_Type><Track_Type>bonus</Track_Type>
+        </extra></track></media></MediaInfo>"#,
+    )
+    .unwrap();
+    let data = mi.to_data();
+    let track = &data["tracks"][0];
+    assert_eq!(track["track_type"], "Audio");
+    assert_eq!(
+        track["other_track_type"],
+        serde_json::json!(["live", "bonus"])
+    );
+    assert_eq!(mi.audio_tracks().len(), 1);
+}
+
+#[test]
 fn test_parse_sample_xml() {
     let xml_path = test_file("sample.xml");
     let xml_content = std::fs::read_to_string(&xml_path).expect("Failed to read sample.xml");
@@ -40,6 +58,148 @@ fn test_parse_sample_xml() {
     assert_eq!(mi.text_tracks().len(), 0, "Expected 0 Text tracks");
     assert_eq!(mi.other_tracks().len(), 0, "Expected 0 Other tracks");
     assert_eq!(mi.image_tracks().len(), 0, "Expected 0 Image tracks");
+}
+
+#[test]
+fn test_media_xml_containers_and_empty_elements() {
+    let xml = r#"<MediaInfo xmlns="https://mediaarea.net/mediainfo" version="2.0">
+        <media ref="first"><track type="General"><Format>MP4</Format><Title/></track></media>
+        <media ref="second"><track type="A&#117;dio"/><track type="Video"><Format>AVC</Format></track></media>
+    </MediaInfo>"#;
+    let mi = MediaInfo::from_xml_bytes(xml.as_bytes()).unwrap();
+    assert_eq!(mi.tracks().len(), 3);
+    assert_eq!(mi.tracks()[0].get_string("format"), Some("MP4"));
+    assert_eq!(
+        mi.tracks()[0].attributes().get("title"),
+        Some(&rsmediainfo::AttributeValue::Null)
+    );
+    assert_eq!(mi.tracks()[1].track_type(), "Audio");
+    assert!(mi.tracks()[1].attributes().is_empty());
+    assert_eq!(mi.tracks()[2].get_string("format"), Some("AVC"));
+}
+
+#[test]
+fn media_xml_prefixes_preserve_fields_and_track_order() {
+    let xml = r#"<mi:MediaInfo xmlns:mi="https://mediaarea.net/mediainfo" xmlns:custom="urn:custom">
+      <mi:media>
+        <mi:track type="Audio" typeorder="&#49;">
+          <mi:ID>7</mi:ID>
+          <mi:Format>AAC</mi:Format>
+          <mi:extra><mi:Label>A &amp; B</mi:Label><custom:Label>extra</custom:Label></mi:extra>
+        </mi:track>
+        <mi:track typeorder="2" type="Audio"><mi:ID>9</mi:ID></mi:track>
+        <mi:track type="Text"/>
+      </mi:media>
+    </mi:MediaInfo>"#;
+    let info = MediaInfo::from_xml(xml).unwrap();
+    assert_eq!(info.tracks().len(), 3);
+    let audio = info.audio_tracks();
+    assert_eq!(audio[0].get_string("typeorder"), Some("1"));
+    assert_eq!(audio[1].get_string("typeorder"), Some("2"));
+    assert_eq!(audio[0].track_id(), Some("7"));
+    assert_eq!(audio[1].track_id(), Some("9"));
+    assert_eq!(audio[0].get_string("format"), Some("AAC"));
+    assert_eq!(audio[0].get_string("label"), Some("A & B"));
+    assert_eq!(audio[0].get_string("custom:label"), Some("extra"));
+    assert!(info.text_tracks()[0].get("typeorder").is_none());
+    assert_eq!(info.to_data()["tracks"][1]["typeorder"], "2");
+}
+
+#[test]
+fn test_xml_audio_extra_fields_belong_to_their_track() {
+    let xml = r#"<MediaInfo><media>
+        <track type="General">
+            <Title>First</Title>
+            <extra>
+                <Catalog_Number>AB-123</Catalog_Number>
+                <Vocals>Singer &amp; Band</Vocals><Vocals>Guest</Vocals>
+                <Label/>
+            </extra>
+            <Album>Second</Album>
+        </track>
+        <track type="Audio"><extra><MD5_Unencoded>abcd</MD5_Unencoded></extra></track>
+    </media></MediaInfo>"#;
+    let mi = MediaInfo::from_xml(xml).unwrap();
+    let general = mi.general_tracks()[0];
+    assert_eq!(general.get_string("catalog_number"), Some("AB-123"));
+    assert_eq!(general.get_string("vocals"), Some("Singer & Band"));
+    assert_eq!(general.get_list("other_vocals").unwrap(), &["Guest"]);
+    assert_eq!(general.get_string("album"), Some("Second"));
+    assert!(general.attributes().contains_key("label"));
+    assert!(!general.attributes().contains_key("extra"));
+    let audio = mi.audio_tracks()[0];
+    assert_eq!(audio.get_string("md5_unencoded"), Some("abcd"));
+    assert!(audio.get("vocals").is_none());
+}
+
+#[test]
+fn test_track_number_does_not_replace_enclosing_track() {
+    let xml = r#"<File><track type="General">
+        <Format>Flash Video</Format><track>0</track><Title>Example</Title>
+    </track></File>"#;
+    let mi = MediaInfo::from_xml(xml).unwrap();
+    assert_eq!(mi.tracks().len(), 1);
+    let general = mi.general_tracks()[0];
+    assert_eq!(general.get_string("format"), Some("Flash Video"));
+    assert_eq!(general.get_int("track"), Some(0));
+    assert_eq!(general.get_string("title"), Some("Example"));
+}
+
+#[test]
+fn test_incomplete_xml_never_returns_partial_tracks() {
+    for xml in [
+        "<File><track type='General'/>",
+        "<MediaInfo><media><track type='Video'><Format>AVC",
+        "<File/><File/>",
+        "<File/>trailing text",
+    ] {
+        assert!(
+            matches!(
+                MediaInfo::from_xml(xml),
+                Err(MediaInfoError::XmlParseError(_))
+            ),
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn test_quicktime_brand_and_rotated_video_metadata() {
+    // MediaInfo 26.12 reports the brand in Format and the display dimensions
+    // after rotation. The wrapper must preserve those values exactly once.
+    let xml = r#"<MediaInfo><File>
+        <track type="General">
+            <Format>QuickTime</Format>
+            <Codec_ID>qt  </Codec_ID>
+        </track>
+        <track type="Video">
+            <Width>1080</Width><Width>1 080 pixels</Width>
+            <Height>1920</Height><Height>1 920 pixels</Height>
+            <Stored_Width>1088</Stored_Width>
+            <Sampled_Width>1080</Sampled_Width><Sampled_Height>1920</Sampled_Height>
+            <Display_aspect_ratio>0.562</Display_aspect_ratio><Display_aspect_ratio>9:16</Display_aspect_ratio>
+            <Rotation>-90.000</Rotation><Rotation>-90°</Rotation>
+        </track>
+    </File></MediaInfo>"#;
+    let mi = MediaInfo::from_xml(xml).unwrap();
+    let general = mi.general_tracks()[0];
+    assert_eq!(general.get_string("format"), Some("QuickTime"));
+    assert_eq!(general.get_string("codec_id"), Some("qt  "));
+    assert!(general.get("format_profile").is_none());
+
+    let video = mi.video_tracks()[0];
+    assert_eq!(video.get_int("width"), Some(1080));
+    assert_eq!(video.get_int("height"), Some(1920));
+    assert_eq!(video.get_int("stored_width"), Some(1088));
+    assert_eq!(video.get_int("sampled_width"), Some(1080));
+    assert_eq!(video.get_int("sampled_height"), Some(1920));
+    assert_eq!(video.get_string("rotation"), Some("-90.000"));
+    assert_eq!(video.get_list("other_rotation").unwrap(), &["-90°"]);
+    assert_eq!(video.get_string("display_aspect_ratio"), Some("0.562"));
+    assert_eq!(
+        video.get_list("other_display_aspect_ratio").unwrap(),
+        &["9:16"]
+    );
 }
 
 #[test]
@@ -112,6 +272,9 @@ fn test_parse_other_track_xml() {
     let other1 = &mi.other_tracks()[0];
     assert_eq!(other1.track_type(), "Other");
     assert_eq!(other1.get_string("format"), Some("MXF TC"));
+    assert_eq!(other1.get_string("typeorder"), Some("1"));
+    assert_eq!(mi.other_tracks()[1].get_string("typeorder"), Some("2"));
+    assert_eq!(other1.track_id(), Some("1-Material"));
 }
 
 #[test]
@@ -885,6 +1048,34 @@ fn test_empty_attribute_value() {
     let data = general.to_data();
     assert!(data.get("format").is_some());
     assert!(data.get("format").unwrap().is_null());
+}
+
+#[test]
+fn multiline_xml_normalizes_line_endings_but_preserves_character_references() {
+    let xml = "<File><track type=\"General\"><Description>first\r\n<![CDATA[second\rthird]]>&#13;</Description></track></File>";
+    let mi = MediaInfo::from_xml(xml).unwrap();
+    assert_eq!(
+        mi.tracks()[0].get_string("description"),
+        Some("first\nsecond\nthird\r")
+    );
+}
+
+#[test]
+fn padded_integers_in_repeated_fields_preserve_display_values() {
+    let xml = r#"<File><track type="General">
+        <Duration> 123 </Duration><Duration>123 ms</Duration>
+        <File_size> 5 KiB </File_size><File_size> 5120 </File_size>
+        <Title> 123 </Title>
+    </track></File>"#;
+    let mi = MediaInfo::from_xml(xml).unwrap();
+    let track = &mi.tracks()[0];
+    assert_eq!(track.get_int("duration"), Some(123));
+    assert_eq!(track.get_int("file_size"), Some(5120));
+    assert_eq!(
+        track.get_list("other_file_size").unwrap(),
+        &[" 5120 ", " 5 KiB "]
+    );
+    assert_eq!(track.get_string("title"), Some(" 123 "));
 }
 
 #[test]

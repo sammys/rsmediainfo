@@ -1,6 +1,6 @@
 [package]
 name = "rsmediainfo"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Rust wrapper for MediaInfo library"
@@ -11,25 +11,30 @@ readme = "README.md"
 keywords = ["mediainfo", "video", "audio", "metadata"]
 categories = ["multimedia", "parsing"]
 build = "build.rs"
-exclude = ["tests/*"]
+# The benchmark uses a media fixture from tests/data.
+exclude = ["tests/*", "benches/*"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-quick-xml = "0.31"
+quick-xml = "0.43"
 libloading = "0.8"
 widestring = "1.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.150", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
-thiserror = "1.0"
+thiserror = "2"
 log = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3.8"
+tempfile = "3.10"
 tiny_http = "0.12"
-reqwest = { version = "0.12", features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "rustls"] }
 criterion = "0.5"
 
 [[bench]]
@@ -38,12 +43,12 @@ harness = false
 
 [features]
 default = ["bundled"]
-bundled = []
+bundled = ["dep:blake2", "dep:bzip2", "dep:reqwest", "dep:tar", "dep:tempfile", "dep:zip"]
 
 [build-dependencies]
-blake2 = "0.10"
-reqwest = { version = "0.12", features = ["blocking", "rustls-tls"] }
-tar = "0.4"
-tempfile = "3.10"
-zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-bzip2 = "0.4"
+blake2 = { version = "0.10", optional = true }
+reqwest = { version = "0.13.4", optional = true, default-features = false, features = ["blocking", "rustls"] }
+tar = { version = "0.4", optional = true }
+tempfile = { version = "3.10", optional = true }
+zip = { version = "9.0.5", optional = true, default-features = false, features = ["deflate"] }
+bzip2 = { version = "0.4", optional = true }

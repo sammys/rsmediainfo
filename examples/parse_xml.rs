@@ -10,7 +10,7 @@
 //! Run with:
 //!
 //! ```text
-//! cargo run --example parse_xml
+//! cargo run --no-default-features --example parse_xml
 //! ```
 
 use rsmediainfo::MediaInfo;

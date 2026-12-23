@@ -7,7 +7,7 @@
 use crate::error::{MediaInfoError, Result};
 use libloading::{Library, Symbol};
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Inherits the user's `LC_CTYPE` locale from the environment, once per
@@ -109,6 +109,8 @@ pub struct MediaInfoLib {
     /// The loaded dynamic library. Must be kept alive while functions are in use.
     #[allow(dead_code)]
     library: Library,
+    /// The successful loader argument, which may be a bare system filename.
+    pub(crate) path: PathBuf,
 
     /// Function pointers to the MediaInfo API
     new: MediaInfoNew,
@@ -181,6 +183,7 @@ impl MediaInfoLib {
 
         Ok(MediaInfoLib {
             library,
+            path: path.to_owned(),
             new: new_fn,
             delete: delete_fn,
             close: close_fn,

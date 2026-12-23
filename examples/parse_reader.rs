@@ -1,4 +1,4 @@
-//! Example that parses a media file from an already-open file handle.
+//! Parse a file handle or standard input and print all tracks as JSON.
 //!
 //! Use this approach when you have a `Read + Seek` source you want to feed
 //! the parser directly, instead of letting it open a path on your behalf.
@@ -9,25 +9,28 @@
 //!
 //! ```text
 //! cargo run --example parse_reader -- tests/data/sample.mp4
+//! cargo run --example parse_reader -- -
 //! ```
 
 use rsmediainfo::MediaInfo;
 use std::env;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
-    let path = args.next().ok_or("usage: parse_reader <media_path>")?;
+    let mut args = env::args_os().skip(1);
+    let path = args.next().ok_or("usage: parse_reader <media_path|->")?;
 
-    let file = File::open(&path)?;
-    let mut reader = BufReader::new(file);
-    let mi = MediaInfo::parse_media_info(&mut reader)?;
+    let mi = if path == "-" {
+        MediaInfo::parse_from_stream(&mut io::stdin().lock())?
+            .into_media_info()
+            .ok_or("expected structured metadata")?
+    } else {
+        let file = File::open(&path)?;
+        MediaInfo::parse_media_info(&mut BufReader::new(file))?
+    };
 
-    println!("Parsed {} tracks from {path}", mi.tracks().len());
-    for track in mi.tracks() {
-        println!("  {} track", track.track_type());
-    }
+    println!("{}", serde_json::to_string_pretty(&mi.to_data())?);
 
     Ok(())
 }

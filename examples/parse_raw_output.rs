@@ -1,9 +1,6 @@
-//! Example that requests the underlying library's raw JSON output instead
-//! of a structured `MediaInfo` value.
+//! Print MediaInfo's native output. The default format is JSON.
 //!
-//! Setting `ParseOptions::output("JSON")` makes the parse call return the
-//! verbatim text payload the library would emit on its own command line,
-//! ready to pipe into another tool, write to disk, or send over the wire.
+//! `MediaInfo::parse_to_string` returns the library's output directly.
 //! Other accepted output values include `""` (or `"text"`) for the default
 //! human-readable text report, `"XML"` / `"OLDXML"` for XML, and
 //! `%`-delimited templates such as `"General;%FileSize%"`.
@@ -12,24 +9,21 @@
 //!
 //! ```text
 //! cargo run --example parse_raw_output -- tests/data/sample.mp4
+//! cargo run --example parse_raw_output -- tests/data/sample.mp4 XML
+//! cargo run --example parse_raw_output -- tests/data/sample.mp4 "General;%FileSize%"
 //! ```
 
-use rsmediainfo::{MediaInfo, ParseOptions, ParseOutput};
+use rsmediainfo::MediaInfo;
 use std::env;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
-    let path = args.next().ok_or("usage: parse_raw_output <media_path>")?;
-
-    let opts = ParseOptions::new().output("JSON");
-    let result = MediaInfo::parse_with_options(path.as_str(), &opts)?;
-
-    // With `output` set, the parse call returns raw text rather than a
-    // structured `MediaInfo`. The other variant of `ParseOutput` would only
-    // appear if the option were left unset.
-    if let ParseOutput::Output(text) = result {
-        println!("{text}");
-    }
+    let mut args = env::args_os().skip(1);
+    let path = args
+        .next()
+        .ok_or("usage: parse_raw_output <media_path> [format]")?;
+    let format = args.next().unwrap_or_else(|| "JSON".into());
+    let format = format.to_str().ok_or("expected a UTF-8 output format")?;
+    print!("{}", MediaInfo::parse_to_string(path, format)?);
 
     Ok(())
 }

@@ -1,5 +1,4 @@
-//! Minimal example that parses a media file from a path on disk and prints
-//! the audio and video tracks as a structured data dictionary.
+//! Print all tracks and their metadata as JSON for a local file.
 //!
 //! Run with:
 //!
@@ -11,21 +10,12 @@ use rsmediainfo::MediaInfo;
 use std::env;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args_os().skip(1);
     let path = args.next().ok_or("usage: parse_path <media_path>")?;
 
     let mi = MediaInfo::parse_media_info_path(path)?;
 
-    for track in mi.tracks() {
-        match track.track_type() {
-            "Audio" | "Video" => {
-                let data = track.to_data();
-                println!("{} track:", track.track_type());
-                println!("{data:#?}");
-            }
-            _ => {}
-        }
-    }
+    println!("{}", serde_json::to_string_pretty(&mi.to_data())?);
 
     Ok(())
 }

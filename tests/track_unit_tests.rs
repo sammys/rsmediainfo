@@ -5,7 +5,25 @@
 //! only. They do not depend on the underlying media library and run as part
 //! of the standard `cargo test` invocation.
 
-use rsmediainfo::{Track, TrackId};
+use rsmediainfo::{AttributeValue, MediaInfo, MediaInfoError, Track, TrackId};
+
+#[test]
+fn wide_integer_access_is_exact_and_checked() {
+    let mut track = Track::new("General".into());
+    track.set_string("unique_id".into(), u128::MAX.to_string());
+    assert_eq!(track.get_u128("unique_id"), Some(u128::MAX));
+    assert_eq!(track.get_int("unique_id"), None);
+    assert_eq!(track.to_data()["unique_id"], u128::MAX.to_string());
+    track.set_int("size".into(), 42);
+    assert_eq!(track.get_u128("size"), Some(42));
+    track.set_int("size".into(), -1);
+    assert_eq!(track.get_u128("size"), None);
+    for text in ["-1", "3.5", "", "340282366920938463463374607431768211456"] {
+        track.set_string("size".into(), text.into());
+        assert_eq!(track.get_u128("size"), None);
+    }
+    assert_eq!(track.get_u128("missing"), None);
+}
 
 #[test]
 fn test_track_creation() {
@@ -167,4 +185,26 @@ fn test_track_to_data() {
     assert_eq!(data.get("track_id").unwrap(), "1");
     assert_eq!(data.get("format").unwrap(), "Matroska");
     assert_eq!(data.get("duration").unwrap(), 3000);
+}
+
+#[test]
+fn json_output_is_read_with_its_nested_objects() {
+    let json = r#"{"media":{"@ref":"a.mkv","track":[
+        {"@type":"General","Format":"Matroska","extra":{"Source":"disc"}},
+        {"@type":"Audio","Channels":"2"}]}}"#;
+    let info = MediaInfo::from_json(json).unwrap();
+
+    assert_eq!(info.path.as_deref(), Some(std::path::Path::new("a.mkv")));
+    let types: Vec<_> = info.tracks().iter().map(|t| t.track_type.as_str()).collect();
+    assert_eq!(types, ["General", "Audio"]);
+
+    let extra = info.tracks()[0].get("extra").unwrap();
+    assert!(matches!(extra, AttributeValue::Object(o) if o["Source"].as_str() == Some("disc")));
+    assert_eq!(extra.as_u128(), None);
+    assert_eq!(info.tracks()[0].to_data()["extra"]["Source"], "disc");
+
+    assert!(matches!(
+        MediaInfo::from_json("{"),
+        Err(MediaInfoError::JsonParseError(_))
+    ));
 }

@@ -17,7 +17,7 @@ body:
         ```
         cargo tree -p rsmediainfo
         ```
-      placeholder: "0.2.0"
+      placeholder: "0.3.0"
     validations:
       required: true
 
@@ -27,7 +27,7 @@ body:
       label: MediaInfo Library Version
       description: |
         Which version of the MediaInfo shared library are you loading? Use `mediainfo --Version` for a system install, or note "bundled" if you are using the default `bundled` feature.
-      placeholder: "bundled / 24.05"
+      placeholder: "bundled / 26.12"
     validations:
       required: true
 
@@ -37,7 +37,7 @@ body:
       label: Rust Version
       description: |
         Output of `rustc --version`.
-      placeholder: "rustc 1.85.0 (a7c28cbb0 2025-02-20)"
+      placeholder: "rustc 1.88.0 (6b00bc388 2025-06-23)"
     validations:
       required: true
 

@@ -19,6 +19,10 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+const NATIVE_CHUNK_SIZE: usize = 64 * 1024;
+// Only seekable inputs can report their length and honor native seek requests.
+type SeekFn<R> = fn(&mut R, SeekFrom) -> std::io::Result<u64>;
+
 /// Library version information.
 ///
 /// Holds the parsed major / minor / patch components of the underlying media
@@ -137,10 +141,8 @@ pub struct ParseOptions {
     pub library_file: Option<PathBuf>,
 
     /// Directory to search for a bundled shared library before falling
-    /// back to system paths. When unset, the parser uses the directory
-    /// containing the current executable as the default bundled search
-    /// location, falling back to the current working directory if that
-    /// is not usable. Defaults to `None`.
+    /// back to system paths. Defaults to `None`, which uses the search
+    /// order described by [`MediaInfoContext::new`].
     pub library_search_dir: Option<PathBuf>,
 
     /// When `true`, the parser extracts embedded cover art as base64
@@ -163,11 +165,13 @@ pub struct ParseOptions {
     /// formatting that some integrations rely on. Defaults to `false`.
     pub legacy_stream_display: bool,
 
-    /// Extra option key/value pairs forwarded verbatim to the underlying
-    /// option setter. The crate issues a `Reset` after the parse on
-    /// library version 19.9 and newer so the next call starts clean; on
-    /// older builds it cannot, and a warning is logged through the
-    /// `log` crate. Defaults to `None`.
+    /// Extra options forwarded to MediaInfo. These override the corresponding
+    /// settings for `Complete`, `LegacyStreamDisplay`, `ParseSpeed` and
+    /// `Cover_Data`. The wrapper sets `CharSet`, `Output` and `Inform` last so
+    /// the result matches [`Self::output`]. On MediaInfo 19.9 and newer,
+    /// the crate resets custom options even after a read or open error.
+    /// Older builds log a warning and can retain custom options between
+    /// calls. Defaults to `None`.
     ///
     /// # Thread safety
     ///
@@ -191,12 +195,14 @@ pub struct ParseOptions {
 
     /// Buffer size in bytes for the reader-driven parse path. `None`
     /// means "consume the reader in a single `read_to_end` call".
-    /// Defaults to `Some(64 * 1024)`.
+    /// Defaults to `Some(64 * 1024)`. Reader calls reject zero or
+    /// unaddressable buffer sizes with [`MediaInfoError::InvalidInput`].
     pub buffer_size: Option<usize>,
 
-    /// How invalid UTF-8 in the library's XML output is handled. See
-    /// [`EncodingErrorMode`] for the available strategies. Defaults to
-    /// [`EncodingErrorMode::Strict`].
+    /// Encoding policy retained for compatibility. The native interface
+    /// already supplies a Rust string, so this setting has no effect on
+    /// native parse results. To decode XML bytes use
+    /// [`MediaInfo::from_xml_bytes_with_encoding`].
     pub encoding_errors: EncodingErrorMode,
 }
 
@@ -296,7 +302,7 @@ impl Default for ParseOptions {
             legacy_stream_display: false,
             mediainfo_options: None,
             output: None,
-            buffer_size: Some(64 * 1024),
+            buffer_size: Some(NATIVE_CHUNK_SIZE),
             encoding_errors: EncodingErrorMode::default(),
         }
     }
@@ -328,6 +334,8 @@ impl ParseOptions {
     ///
     /// When `true`, embedded cover art is exposed as a base64 string on
     /// the general track. Requires library version 18.3 or newer.
+    /// The wrapper returns the value reported by MediaInfo without
+    /// inspecting the original file or modifying the image bytes.
     pub fn cover_data(mut self, cover_data: bool) -> Self {
         self.cover_data = cover_data;
         self
@@ -344,8 +352,7 @@ impl ParseOptions {
 
     /// Sets [`Self::full`].
     ///
-    /// When `true`, every track is rendered with the complete attribute
-    /// set rather than the abbreviated default.
+    /// Defaults to `true`. Set this to `false` for abbreviated output.
     pub fn full(mut self, full: bool) -> Self {
         self.full = full;
         self
@@ -361,9 +368,9 @@ impl ParseOptions {
     /// key/value pairs that the parse call will forward to the
     /// underlying library.
     ///
-    /// The crate issues a `Reset` after the parse on library 19.9 and
-    /// newer; on older builds it cannot, and a warning is logged
-    /// through the `log` crate to make the limitation visible.
+    /// See [`Self::mediainfo_options`](field@Self::mediainfo_options) for option precedence. MediaInfo
+    /// 19.9 and newer support resetting options after the parse. Older
+    /// builds log a warning and can retain custom options between calls.
     pub fn mediainfo_options(mut self, options: HashMap<String, String>) -> Self {
         self.mediainfo_options = Some(options);
         self
@@ -381,7 +388,8 @@ impl ParseOptions {
     /// Sets [`Self::buffer_size`].
     ///
     /// `None` reads the entire input in a single `read_to_end` call;
-    /// `Some(n)` reads in `n`-byte chunks through the buffer protocol.
+    /// `Some(n)` reads up to `n` bytes at a time. Both modes feed the
+    /// native library in chunks of at most 64 KiB.
     pub fn buffer_size(mut self, size: Option<usize>) -> Self {
         self.buffer_size = size;
         self
@@ -389,19 +397,20 @@ impl ParseOptions {
 
     /// Sets [`Self::encoding_errors`].
     ///
-    /// Controls how invalid UTF-8 in the library's XML output is
-    /// handled. See [`EncodingErrorMode`] for the available strategies.
+    /// Native parse results are already strings. To apply this policy to
+    /// XML bytes, pass the field to [`MediaInfo::from_xml_bytes_with_encoding`].
     ///
     /// # Example
     ///
     /// ```
     /// use rsmediainfo::{ParseOptions, EncodingErrorMode};
     ///
-    /// let strict_opts = ParseOptions::new()
-    ///     .encoding_errors(EncodingErrorMode::Strict);
-    ///
-    /// let replace_opts = ParseOptions::new()
+    /// let options = ParseOptions::new()
     ///     .encoding_errors(EncodingErrorMode::Replace);
+    /// let xml = b"<File><track type='General'><Title>\xff</Title></track></File>";
+    /// let info = rsmediainfo::MediaInfo::from_xml_bytes_with_encoding(xml, options.encoding_errors)?;
+    /// assert_eq!(info.tracks()[0].get_string("title"), Some("\u{fffd}"));
+    /// # Ok::<(), rsmediainfo::MediaInfoError>(())
     /// ```
     pub fn encoding_errors(mut self, mode: EncodingErrorMode) -> Self {
         self.encoding_errors = mode;
@@ -470,6 +479,15 @@ struct LoadedLibrary<'a> {
     version_number: &'a str,
 }
 
+// Keep the reset inside the parse lock, including on early I/O or open errors.
+struct ResetOptionsOnDrop<'a>(&'a MediaInfoHandle);
+
+impl Drop for ResetOptionsOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.option("Reset", "");
+    }
+}
+
 /// Process-wide lazy default [`MediaInfoContext`].
 ///
 /// `OnceLock` gives the single-initialization guarantee, the inner
@@ -510,9 +528,8 @@ fn default_context() -> Result<Arc<MediaInfoContext>> {
 /// Drops the cached default [`MediaInfoContext`] so the next free
 /// function parse call rebuilds it from scratch.
 ///
-/// This is the only way to recover from a library-load failure that
-/// was observed earlier in the process without restarting, or to pick
-/// up a new library copy that was installed after the first parse.
+/// Use this after a successful load to pick up a changed library path.
+/// Failed loads are retried automatically.
 pub fn reset_default_context() {
     if let Some(lock) = DEFAULT_CONTEXT.get() {
         let mut guard = lock.write().expect("default context lock poisoned");
@@ -643,8 +660,11 @@ impl MediaInfo {
         Ok(mij.media)
     }
 
-    /// Constructs a [`MediaInfo`] from a pre-generated XML string using
-    /// the default strict encoding mode.
+    /// Constructs a [`MediaInfo`] from a pre-generated XML string.
+    ///
+    /// Accepts both `OLDXML` (`<File>`) and `XML` (`<media>`). Field names
+    /// and units follow the input format. Tracks from multiple files are
+    /// returned in document order.
     ///
     /// This entrypoint never touches the underlying media library, so it
     /// works in environments where the shared library is not available
@@ -652,8 +672,8 @@ impl MediaInfo {
     ///
     /// # Errors
     ///
-    /// Returns [`MediaInfoError::XmlParseError`] when the input is not
-    /// well-formed XML or contains invalid UTF-8.
+    /// Returns [`MediaInfoError::XmlParseError`] when the XML parser
+    /// encounters malformed or incomplete input.
     ///
     /// # Example
     ///
@@ -668,14 +688,13 @@ impl MediaInfo {
         Self::from_xml_with_encoding(xml, EncodingErrorMode::Strict)
     }
 
-    /// Constructs a [`MediaInfo`] from a pre-generated XML string with a
-    /// caller-supplied [`EncodingErrorMode`].
+    /// Equivalent to [`Self::from_xml`]. A Rust string is already valid
+    /// UTF-8, so the encoding mode has no effect. Use
+    /// [`Self::from_xml_bytes_with_encoding`] for undecoded input.
     ///
     /// # Errors
     ///
-    /// Returns [`MediaInfoError::XmlParseError`] when the input is not
-    /// well-formed XML, or when invalid UTF-8 is encountered under
-    /// [`EncodingErrorMode::Strict`].
+    /// Same as [`Self::from_xml`].
     ///
     /// # Example
     ///
@@ -757,25 +776,21 @@ impl MediaInfo {
     /// releases the cached context so the next parse call rebuilds it
     /// from scratch. Useful when:
     ///
-    /// - The shared library was missing at the first call but has
-    ///   since been installed.
     /// - The process intentionally installed a new library copy and
     ///   wants new parses to pick it up.
     /// - A test wants to force a clean default-context state between
     ///   runs.
     ///
-    /// This is a rare-path escape hatch. Most programs never need it.
+    /// Failed loads are retried automatically without a reset.
     pub fn reset_default_context() {
         reset_default_context();
     }
 
-    /// Loads the underlying library and returns its raw version string
-    /// alongside the parsed [`LibVersion`].
+    /// Loads the library and returns the version number as text and as
+    /// a parsed [`LibVersion`].
     ///
-    /// The raw string is whatever the library reports for the
-    /// `Info_Version` option (typically `"20.09"`-shaped). The parsed
-    /// [`LibVersion`] is the same value as a struct so callers can use
-    /// the feature-detection helpers without re-parsing it.
+    /// For example, `MediaInfoLib - v20.09` yields the string `"20.09"`.
+    /// The parsed value provides feature-detection helpers.
     ///
     /// # Errors
     ///
@@ -800,6 +815,20 @@ impl MediaInfo {
     pub fn library_version(library_file: Option<&Path>) -> Result<(String, LibVersion)> {
         let (_lib, version_number, version) = load_library_full(library_file, None)?;
         Ok((version_number, version))
+    }
+
+    /// Probes the library and returns the path or filename accepted by the
+    /// dynamic loader. A system search may return only the filename.
+    ///
+    /// This performs a fresh lookup like [`Self::library_version`]. To inspect
+    /// a running context, use [`MediaInfoContext::library_path`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::library_version`].
+    pub fn library_path(library_file: Option<&Path>) -> Result<PathBuf> {
+        let (lib, _, _) = load_library_full(library_file, None)?;
+        Ok(lib.path.clone())
     }
 
     /// Parses any supported source (path, URL, or reader) using the
@@ -1024,8 +1053,7 @@ impl MediaInfo {
 
         let handle = MediaInfoHandle::new(loaded.lib.clone());
 
-        Self::configure_parse_options(&handle, &loaded.version, loaded.version_number, options);
-        Self::configure_output_options(&handle, &loaded.version, options);
+        let _reset = Self::configure_handle(&handle, loaded, options);
 
         // Probe the filesystem first so missing-file errors surface as
         // FileNotFound rather than the more generic library parse error.
@@ -1037,15 +1065,7 @@ impl MediaInfo {
             return Err(MediaInfoError::parse_error(&path_str));
         }
 
-        let output = handle.inform();
-
-        // Reset the global option store on library builds that support
-        // it, so the next parse call starts from a clean slate.
-        if options.mediainfo_options.is_some() && loaded.version.supports_reset() {
-            handle.option("Reset", "");
-        }
-
-        Ok(output)
+        Ok(handle.inform())
     }
 
     fn parse_to_string_from_url(url: &str, options: &ParseOptions) -> Result<String> {
@@ -1079,13 +1099,12 @@ impl MediaInfo {
     ) -> Result<String> {
         let handle = MediaInfoHandle::new(loaded.lib.clone());
 
-        Self::configure_parse_options(&handle, &loaded.version, loaded.version_number, options);
-        Self::configure_output_options(&handle, &loaded.version, options);
+        let reset = Self::configure_handle(&handle, loaded, options);
 
         if handle.open(url) == 0 {
-            if options.mediainfo_options.is_some() && loaded.version.supports_reset() {
-                handle.option("Reset", "");
-            }
+            // The fallback configures its own handle.
+            drop(reset);
+            drop(handle);
 
             // The native opener could not handle the URL. For plain HTTP we
             // try a built-in fetch fallback so the caller still gets results
@@ -1101,26 +1120,19 @@ impl MediaInfo {
             return Err(MediaInfoError::parse_error(url));
         }
 
-        let output = handle.inform();
-
-        if options.mediainfo_options.is_some() && loaded.version.supports_reset() {
-            handle.option("Reset", "");
-        }
-
-        Ok(output)
+        Ok(handle.inform())
     }
 
     /// Parses any `Read + Seek` source through the buffer-protocol path.
     ///
-    /// The reader is consumed in `buffer_size`-sized chunks (or in a
-    /// single `read_to_end` call when `buffer_size` is `None`). Readers
-    /// must produce raw bytes — text-mode readers are not supported by
-    /// the type system and would not produce the right results anyway.
+    /// The parser rewinds the reader to the start, then reads binary data in
+    /// chunks and follows MediaInfo's seek requests. The final position is
+    /// unspecified. Use [`Self::parse_from_stream`] for sequential input.
     ///
     /// # Errors
     ///
     /// Same as [`MediaInfo::parse`].
-    pub fn parse_from_reader<R: ReadSeek>(reader: &mut R) -> Result<ParseOutput> {
+    pub fn parse_from_reader<R: ReadSeek + ?Sized>(reader: &mut R) -> Result<ParseOutput> {
         Self::parse_from_reader_with_options(reader, &ParseOptions::default())
     }
 
@@ -1135,19 +1147,43 @@ impl MediaInfo {
     /// # Errors
     ///
     /// Same as [`MediaInfo::parse`].
-    pub fn parse_from_reader_with_options<R: ReadSeek>(
-        reader: &mut R,
+    pub fn parse_from_reader_with_options<R: ReadSeek + ?Sized>(
+        mut reader: &mut R,
         options: &ParseOptions,
     ) -> Result<ParseOutput> {
-        if options.output.is_some() {
-            let output = Self::parse_reader_to_string_internal(reader, options)?;
-            return Ok(ParseOutput::Output(output));
-        }
+        Self::parse_input_with_options(MediaInfoInput::Reader(&mut reader), options)
+    }
 
-        let output = Self::parse_reader_to_string_internal(reader, options)?;
-        let mi =
-            MediaInfo::from_xml_bytes_with_encoding(output.as_bytes(), options.encoding_errors)?;
-        Ok(ParseOutput::MediaInfo(mi))
+    /// Parses a sequential source such as standard input or a pipe.
+    ///
+    /// Reading begins at the current position. MediaInfo may finish before EOF.
+    /// Without a known length or random access, some metadata may be missing.
+    /// Prefer [`Self::parse_from_reader`] when the source supports seeking.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O errors from the stream and the same library and XML errors
+    /// as [`Self::parse_from_reader`].
+    pub fn parse_from_stream<R: Read + ?Sized>(stream: &mut R) -> Result<ParseOutput> {
+        Self::parse_from_stream_with_options(stream, &ParseOptions::default())
+    }
+
+    /// Parses a sequential source with the given options, including raw output.
+    ///
+    /// The default reads in chunks. With `buffer_size(None)`, the entire
+    /// remaining stream is buffered until EOF and parsed as seekable data.
+    /// Only use that mode with finite inputs that fit in memory.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::parse_from_stream`]. Invalid buffer sizes return
+    /// [`MediaInfoError::InvalidInput`].
+    pub fn parse_from_stream_with_options<R: Read + ?Sized>(
+        stream: &mut R,
+        options: &ParseOptions,
+    ) -> Result<ParseOutput> {
+        let output = Self::parse_reader_to_string_internal(stream, options, None)?;
+        Self::parse_output(output, options)
     }
 
     /// Parses a [`MediaInfoInput`] using the default [`ParseOptions`].
@@ -1168,14 +1204,16 @@ impl MediaInfo {
         input: MediaInfoInput<'_>,
         options: &ParseOptions,
     ) -> Result<ParseOutput> {
+        let output = Self::parse_input_to_string_with_options(input, options)?;
+        Self::parse_output(output, options)
+    }
+
+    fn parse_output(output: String, options: &ParseOptions) -> Result<ParseOutput> {
         if options.output.is_some() {
-            let output = Self::parse_input_to_string_with_options(input, options)?;
             return Ok(ParseOutput::Output(output));
         }
 
-        let output = Self::parse_input_to_string_with_options(input, options)?;
-        let mi =
-            MediaInfo::from_xml_bytes_with_encoding(output.as_bytes(), options.encoding_errors)?;
+        let mi = Self::from_xml_with_encoding(&output, options.encoding_errors)?;
         Ok(ParseOutput::MediaInfo(mi))
     }
 
@@ -1213,7 +1251,7 @@ impl MediaInfo {
         output_format: &str,
     ) -> Result<String> {
         let options = ParseOptions::new().output(output_format.to_string());
-        Self::parse_reader_to_string_internal(reader, &options)
+        Self::parse_reader_to_string_internal(reader, &options, Some(Seek::seek))
     }
 
     /// Parses any `Read + Seek` source with caller-supplied
@@ -1222,12 +1260,13 @@ impl MediaInfo {
         reader: &mut R,
         options: &ParseOptions,
     ) -> Result<String> {
-        Self::parse_reader_to_string_internal(reader, options)
+        Self::parse_reader_to_string_internal(reader, options, Some(Seek::seek))
     }
 
-    fn parse_reader_to_string_internal<R: ReadSeek + ?Sized>(
+    fn parse_reader_to_string_internal<R: Read + ?Sized>(
         reader: &mut R,
         options: &ParseOptions,
+        seek: Option<SeekFn<R>>,
     ) -> Result<String> {
         // Resolve the library before taking the parse lock so the
         // inner probe-handle serialization in `load_library_full` /
@@ -1243,103 +1282,98 @@ impl MediaInfo {
                 version,
                 version_number: &version_number,
             };
-            return Self::parse_reader_to_string_internal_unlocked(&loaded, reader, options);
+            return Self::parse_reader_to_string_internal_unlocked(&loaded, reader, options, seek);
         }
 
         let ctx = default_context()?;
         let _parse_guard = parse_lock();
         let loaded = ctx.loaded();
-        Self::parse_reader_to_string_internal_unlocked(&loaded, reader, options)
+        Self::parse_reader_to_string_internal_unlocked(&loaded, reader, options, seek)
     }
 
-    fn parse_reader_to_string_internal_unlocked<R: ReadSeek + ?Sized>(
+    fn parse_reader_to_string_internal_unlocked<R: Read + ?Sized>(
         loaded: &LoadedLibrary<'_>,
         reader: &mut R,
         options: &ParseOptions,
+        seek: Option<SeekFn<R>>,
     ) -> Result<String> {
-        // Discover the total stream length up front so the buffer
-        // protocol can give the library a meaningful file size hint, then
-        // rewind to the start before the read loop kicks off.
-        let file_size = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
+        if options
+            .buffer_size
+            .is_some_and(|size| size == 0 || size > isize::MAX as usize)
+        {
+            return Err(MediaInfoError::invalid_input(
+                "buffer_size must be a positive, addressable byte count or None",
+            ));
+        }
 
         let handle = MediaInfoHandle::new(loaded.lib.clone());
+        let _reset = Self::configure_handle(&handle, loaded, options);
 
-        Self::configure_parse_options(&handle, &loaded.version, loaded.version_number, options);
-        Self::configure_output_options(&handle, &loaded.version, options);
-
-        handle.open_buffer_init(file_size, 0);
-
-        if let Some(buffer_size) = options.buffer_size {
-            let mut buffer = vec![0u8; buffer_size];
-
-            loop {
-                let bytes_read = reader.read(&mut buffer)?;
-                if bytes_read == 0 {
-                    break;
-                }
-
-                // Bit 3 (0x08) of the buffer-continue result is the
-                // library's "I have everything I need" signal. When it
-                // is set we stop reading even though there may be more
-                // bytes left in the stream.
-                let result = handle.open_buffer_continue(&buffer[..bytes_read]);
-                if result & 0x08 != 0 {
-                    break;
-                }
-
-                // The library may also ask us to seek to a specific
-                // offset before delivering the next chunk; honor the
-                // request and re-initialize the buffer protocol so the
-                // file-position bookkeeping stays consistent.
-                let seek_pos = handle.open_buffer_continue_goto_get();
-                if seek_pos != u64::MAX {
-                    reader.seek(SeekFrom::Start(seek_pos))?;
-                    let current_pos = reader.stream_position()?;
-                    handle.open_buffer_init(file_size, current_pos);
-                }
-            }
+        if let Some(size) = options.buffer_size {
+            Self::feed_reader(&handle, reader, size, seek)?;
         } else {
-            // Single-shot path: feed the entire stream to the library
-            // in one call. The same finished/seek bits are still
-            // honored so the loop terminates correctly even when the
-            // library wants to seek around.
-            let mut buffer = Vec::new();
-
-            loop {
-                buffer.clear();
-                reader.read_to_end(&mut buffer)?;
-                if buffer.is_empty() {
-                    break;
-                }
-
-                let result = handle.open_buffer_continue(&buffer);
-                if result & 0x08 != 0 {
-                    break;
-                }
-
-                let seek_pos = handle.open_buffer_continue_goto_get();
-                if seek_pos != u64::MAX {
-                    reader.seek(SeekFrom::Start(seek_pos))?;
-                    let current_pos = reader.stream_position()?;
-                    handle.open_buffer_init(file_size, current_pos);
-                } else {
-                    break;
-                }
+            // Read the source only once. Native seek requests can then be
+            // satisfied in memory, even when they refer to earlier offsets.
+            let mut data = Vec::new();
+            if let Some(seek) = seek {
+                seek(reader, SeekFrom::Start(0))?;
             }
+            reader.read_to_end(&mut data)?;
+            let mut cursor = std::io::Cursor::new(data);
+            Self::feed_reader(&handle, &mut cursor, NATIVE_CHUNK_SIZE, Some(Seek::seek))?;
         }
 
         handle.open_buffer_finalize();
+        Ok(handle.inform())
+    }
 
-        let output = handle.inform();
+    fn feed_reader<R: Read + ?Sized>(
+        handle: &MediaInfoHandle,
+        reader: &mut R,
+        size: usize,
+        seek: Option<SeekFn<R>>,
+    ) -> Result<()> {
+        let file_size = if let Some(seek) = seek {
+            let len = seek(reader, SeekFrom::End(0))?;
+            seek(reader, SeekFrom::Start(0))?;
+            len
+        } else {
+            // MediaInfo's sentinel for an input of unknown length.
+            u64::MAX
+        };
+        handle.open_buffer_init(file_size, 0);
+        let size = size.min(usize::try_from(file_size).unwrap_or(usize::MAX));
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(size).map_err(|_| {
+            MediaInfoError::invalid_input("Could not allocate the requested reader buffer")
+        })?;
+        buffer.resize(size, 0);
 
-        // Reset the global option store on library builds that support
-        // it, so the next parse call starts from a clean slate.
-        if options.mediainfo_options.is_some() && loaded.version.supports_reset() {
-            handle.option("Reset", "");
+        'read: loop {
+            let bytes_read = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            };
+
+            // Large single native calls can misidentify PCM in tagged WAV
+            // and AIFF files as DTS. Keep native probes independent of I/O size.
+            for chunk in buffer[..bytes_read].chunks(NATIVE_CHUNK_SIZE) {
+                if handle.open_buffer_continue(chunk) & 0x08 != 0 {
+                    break 'read;
+                }
+                // For sequential input MediaInfo handles skipping internally.
+                let Some(seek) = seek else { continue };
+                let offset = handle.open_buffer_continue_goto_get();
+                if offset != u64::MAX {
+                    let actual = seek(reader, SeekFrom::Start(offset))?;
+                    handle.open_buffer_init(file_size, actual);
+                    continue 'read;
+                }
+            }
         }
-
-        Ok(output)
+        Ok(())
     }
 
     fn parse_url_via_http(
@@ -1349,7 +1383,12 @@ impl MediaInfo {
     ) -> Result<String> {
         let bytes = Self::fetch_http_bytes(url).map_err(|_| MediaInfoError::parse_error(url))?;
         let mut cursor = std::io::Cursor::new(bytes);
-        Self::parse_reader_to_string_internal_unlocked(loaded, &mut cursor, options)
+        Self::parse_reader_to_string_internal_unlocked(
+            loaded,
+            &mut cursor,
+            options,
+            Some(Seek::seek),
+        )
     }
 
     fn fetch_http_bytes(url: &str) -> Result<Vec<u8>> {
@@ -1536,9 +1575,13 @@ impl MediaInfo {
             return Some(PathBuf::from(dir));
         }
 
-        // Next: the directory the build script staged the bundled
-        // library into, recorded at compile time.
-        if let Some(dir) = option_env!("RS_MEDIAINFO_BUNDLED_DIR") {
+        // A distributed executable may no longer have its Cargo build tree.
+        // Only prefer the staging directory while it contains the library.
+        if let Some(dir) = option_env!("RS_MEDIAINFO_BUNDLED_DIR")
+            && platform::get_library_names()
+                .iter()
+                .any(|name| Path::new(dir).join(name).is_file())
+        {
             return Some(PathBuf::from(dir));
         }
 
@@ -1573,12 +1616,15 @@ impl MediaInfo {
         Ok(version_num.to_string())
     }
 
-    fn configure_parse_options(
-        handle: &MediaInfoHandle,
-        version: &LibVersion,
-        version_number: &str,
+    #[must_use]
+    fn configure_handle<'a>(
+        handle: &'a MediaInfoHandle,
+        loaded: &LoadedLibrary<'_>,
         options: &ParseOptions,
-    ) {
+    ) -> Option<ResetOptionsOnDrop<'a>> {
+        let version = &loaded.version;
+        let reset = (options.mediainfo_options.is_some() && version.supports_reset())
+            .then(|| ResetOptionsOnDrop(handle));
         // The Cover_Data option only exists on library 18.3 and newer;
         // older builds always emit cover data unconditionally.
         if version.supports_cover_data() {
@@ -1586,6 +1632,15 @@ impl MediaInfo {
         }
 
         handle.option("ParseSpeed", &options.parse_speed.to_string());
+        handle.option("Complete", if options.full { "1" } else { "" });
+        handle.option(
+            "LegacyStreamDisplay",
+            if options.legacy_stream_display {
+                "1"
+            } else {
+                ""
+            },
+        );
 
         if let Some(ref custom_options) = options.mediainfo_options {
             // On builds without a working Reset option there is no way
@@ -1595,7 +1650,7 @@ impl MediaInfo {
             if !version.supports_reset() {
                 let message = format!(
                     "This version of MediaInfo (v{}) does not support resetting all options to their default values, passing it custom options is not recommended and may result in unpredictable behavior, see https://github.com/MediaArea/MediaInfoLib/issues/1128",
-                    version_number
+                    loaded.version_number
                 );
                 Self::emit_warning(&message);
             }
@@ -1604,6 +1659,9 @@ impl MediaInfo {
                 handle.option(key, value);
             }
         }
+
+        Self::configure_output_options(handle, version, options);
+        reset
     }
 
     fn configure_output_options(
@@ -1625,17 +1683,6 @@ impl MediaInfo {
             version.xml_option_name()
         };
         handle.option("Inform", inform_value);
-
-        handle.option("Complete", if options.full { "1" } else { "" });
-
-        handle.option(
-            "LegacyStreamDisplay",
-            if options.legacy_stream_display {
-                "1"
-            } else {
-                ""
-            },
-        );
     }
 
     fn normalize_output_option(value: &str) -> &str {
@@ -1657,12 +1704,10 @@ impl MediaInfo {
 /// Reusable parse context that loads the MediaInfo shared library once
 /// and reuses it across many parse calls.
 ///
-/// Constructing a [`MediaInfoContext`] pays the one-time library load
-/// cost up front: candidate path resolution, `dlopen` (or the platform
-/// equivalent), FFI symbol binding, and version probing. Every parse
-/// call made through the context skips that work and only creates a
-/// fresh per-call handle, which is dramatically cheaper for batch
-/// workloads such as scanning a directory of media files.
+/// A context resolves the library path, loads the library, binds symbols
+/// and probes the version once. Each parse creates a fresh handle. The
+/// free parse functions also cache a default context when no library
+/// override is supplied.
 ///
 /// A context is `Send + Sync` and `Clone` (the clone is cheap — the
 /// underlying library is shared via [`Arc`]). One context per process is
@@ -1694,12 +1739,12 @@ pub struct MediaInfoContext {
 impl MediaInfoContext {
     /// Constructs a new context using the default library search order.
     ///
-    /// The resolver walks the following locations in order: the
-    /// `RS_MEDIAINFO_LIBRARY_DIR` environment variable, the
-    /// compile-time `RS_MEDIAINFO_BUNDLED_DIR` directory, the directory
-    /// containing the running executable, and finally the current
-    /// working directory. The first location that yields a loadable
-    /// library is used.
+    /// `RS_MEDIAINFO_LIBRARY_DIR` overrides the default search directory.
+    /// Otherwise the resolver uses the staged library if it still exists,
+    /// then checks beside the executable. It uses the working directory
+    /// only if the executable directory cannot be determined. If there is
+    /// no library in the selected directory, the system loader searches
+    /// its standard paths.
     ///
     /// # Errors
     ///
@@ -1749,17 +1794,24 @@ impl MediaInfoContext {
         self.version
     }
 
-    /// Returns the raw version string reported by the loaded library
-    /// (typically something like `"25.10"`).
+    /// Returns the version number without the `MediaInfoLib - v` prefix,
+    /// for example `"26.12"`.
     pub fn library_version_string(&self) -> &str {
         &self.version_number
     }
 
-    /// Returns the explicit library path the context was built with, or
-    /// `None` when the library was resolved through the default search
-    /// order.
+    /// Returns the path passed to [`Self::with_library_file`]. Returns
+    /// `None` for both default and directory-based searches. Use
+    /// [`Self::library_path`] to inspect the successful loader argument.
     pub fn library_file(&self) -> Option<&Path> {
         self.library_file.as_deref()
+    }
+
+    /// Returns the path or filename used to load this context's library,
+    /// including when it was auto-detected. System library lookups can
+    /// return a bare filename. This does not repeat the search.
+    pub fn library_path(&self) -> &Path {
+        &self.lib.path
     }
 
     /// Returns `true` because a context can only be constructed once
@@ -1878,23 +1930,35 @@ impl MediaInfoContext {
     /// [`ParseOptions`].
     pub fn parse_from_reader_with_options<R: ReadSeek + ?Sized>(
         &self,
-        reader: &mut R,
+        mut reader: &mut R,
+        options: &ParseOptions,
+    ) -> Result<ParseOutput> {
+        self.parse_input_with_options(MediaInfoInput::Reader(&mut reader), options)
+    }
+
+    /// Parses a pipe or other sequential source using this context.
+    /// See [`MediaInfo::parse_from_stream`] for the limitations of sequential input.
+    pub fn parse_from_stream<R: Read + ?Sized>(&self, stream: &mut R) -> Result<ParseOutput> {
+        self.parse_from_stream_with_options(stream, &ParseOptions::default())
+    }
+
+    /// Context equivalent of [`MediaInfo::parse_from_stream_with_options`].
+    pub fn parse_from_stream_with_options<R: Read + ?Sized>(
+        &self,
+        stream: &mut R,
         options: &ParseOptions,
     ) -> Result<ParseOutput> {
         self.check_library_overrides(options)?;
-        let _parse_guard = parse_lock();
-        let loaded = self.loaded();
-
-        if options.output.is_some() {
-            let output =
-                MediaInfo::parse_reader_to_string_internal_unlocked(&loaded, reader, options)?;
-            return Ok(ParseOutput::Output(output));
-        }
-
-        let output = MediaInfo::parse_reader_to_string_internal_unlocked(&loaded, reader, options)?;
-        let mi =
-            MediaInfo::from_xml_bytes_with_encoding(output.as_bytes(), options.encoding_errors)?;
-        Ok(ParseOutput::MediaInfo(mi))
+        let output = {
+            let _parse_guard = parse_lock();
+            MediaInfo::parse_reader_to_string_internal_unlocked(
+                &self.loaded(),
+                stream,
+                options,
+                None,
+            )?
+        };
+        MediaInfo::parse_output(output, options)
     }
 
     /// Parses a path and returns the raw text output produced by the
@@ -1938,7 +2002,12 @@ impl MediaInfoContext {
         self.check_library_overrides(options)?;
         let _parse_guard = parse_lock();
         let loaded = self.loaded();
-        MediaInfo::parse_reader_to_string_internal_unlocked(&loaded, reader, options)
+        MediaInfo::parse_reader_to_string_internal_unlocked(
+            &loaded,
+            reader,
+            options,
+            Some(Seek::seek),
+        )
     }
 
     /// Parses a pre-built [`MediaInfoInput`] using the default
@@ -1955,16 +2024,8 @@ impl MediaInfoContext {
         options: &ParseOptions,
     ) -> Result<ParseOutput> {
         self.check_library_overrides(options)?;
-
-        if options.output.is_some() {
-            let output = self.parse_input_to_string_with_options(input, options)?;
-            return Ok(ParseOutput::Output(output));
-        }
-
         let output = self.parse_input_to_string_with_options(input, options)?;
-        let mi =
-            MediaInfo::from_xml_bytes_with_encoding(output.as_bytes(), options.encoding_errors)?;
-        Ok(ParseOutput::MediaInfo(mi))
+        MediaInfo::parse_output(output, options)
     }
 
     fn parse_input_to_string_with_options(
@@ -1981,9 +2042,12 @@ impl MediaInfoContext {
             MediaInfoInput::Url(url) => {
                 MediaInfo::parse_to_string_from_url_unlocked(&loaded, url, options)
             }
-            MediaInfoInput::Reader(reader) => {
-                MediaInfo::parse_reader_to_string_internal_unlocked(&loaded, reader, options)
-            }
+            MediaInfoInput::Reader(reader) => MediaInfo::parse_reader_to_string_internal_unlocked(
+                &loaded,
+                reader,
+                options,
+                Some(Seek::seek),
+            ),
         }
     }
 

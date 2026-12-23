@@ -17,24 +17,21 @@
 ---
 
 - **Idiomatic API** — small, ergonomic surface over the MediaInfo C library
-- **Flexible inputs** — parse from file paths, `Read` sources, in-memory buffers, or remote URLs
+- **Flexible inputs** — parse files, seekable readers, in-memory buffers, pipes, or remote URLs
 - **Structured tracks** — typed `MediaInfo` and `Track` models with insertion-ordered attributes
 - **Multiple output formats** — text, JSON, XML, or `%`-delimited templates straight from the library
 - **Pre-parsed XML** — build a `MediaInfo` from an existing XML payload with no shared library required
 - **Bundled library** — optional download of the MediaInfo shared library at build time
 - **Reusable context** — `MediaInfoContext` loads the shared library once and reuses it across many parse calls for batch workloads
-- **Configurable parsing** — parse speed, completion level, cover art, custom library options, encoding error policy
-- **Typed errors** — every failure mode of the underlying library surfaced through `MediaInfoError`
-- **Thread-safe** — internal serialization keeps the library's global option store deterministic across threads
+- **Configurable parsing** — parse speed, completion level, cover art, custom library options and XML byte decoding
+- **Typed errors** — `MediaInfoError` reports library loading, input, I/O and XML parsing failures
+- **Thread safety** — native parses run one at a time because MediaInfo shares options across handles
 
 ## Installation
 
 ```toml
 [dependencies]
-rsmediainfo = "0.2.0"
-
-# Use a system-installed MediaInfo library instead of the bundled one:
-# rsmediainfo = { version = "0.2.0", default-features = false }
+rsmediainfo = "0.3.0"
 ```
 
 ## Feature Flags
